@@ -6500,8 +6500,6 @@ async def handle_wazzup_webhook(request: web.Request) -> web.Response:
 async def polling_loop() -> None:
     logger.info("Запуск Telegram polling")
     offset: int | None = None
-    last_api_error: str | None = None
-    last_api_error_log_at = 0.0
     while True:
         try:
             async with aiohttp.ClientSession() as session:
@@ -6515,28 +6513,17 @@ async def polling_loop() -> None:
                 ) as resp:
                     data = await resp.json()
                     if data.get("ok"):
-                        last_api_error = None
                         for upd in data.get("result", []):
                             upd_id = upd.get("update_id")
                             if isinstance(upd_id, int):
                                 offset = upd_id + 1
                             asyncio.create_task(handle_telegram_update(upd))
                     else:
-                        error_code = data.get("error_code", resp.status)
-                        description = str(data.get("description") or "неизвестная ошибка")
-                        error_key = f"HTTP {resp.status}; Telegram {error_code}: {description}"
-                        now_mono = time.monotonic()
-                        # Не засоряем журнал одинаковой ошибкой каждые три секунды,
-                        # но повторяем её раз в минуту, пока проблема не исчезнет.
-                        if error_key != last_api_error or now_mono - last_api_error_log_at >= 60:
-                            logger.error("Telegram getUpdates: %s", error_key)
-                            last_api_error = error_key
-                            last_api_error_log_at = now_mono
                         await asyncio.sleep(3)
         except asyncio.CancelledError:
             break
         except Exception as exc:
-            logger.exception("Ошибка polling: %s", exc)
+            logger.warning("Ошибка polling: %s", exc)
             await asyncio.sleep(3)
 
 
@@ -6602,10 +6589,6 @@ async def wazzup_register_webhook() -> None:
 
 
 async def on_startup(app: web.Application) -> None:
-    logger.info(
-        "Конфигурация запуска: WAZZUP_ENABLED=%s, TELEGRAM_BOT_TOKEN задан=%s, TELEGRAM_WEBHOOK_URL задан=%s",
-        WAZZUP_ENABLED, bool(TELEGRAM_BOT_TOKEN), bool(TELEGRAM_WEBHOOK_URL)
-    )
     app["delayed_worker"] = asyncio.create_task(delayed_notifications_worker())
     app["ephemeral_worker"] = asyncio.create_task(ephemeral_cleaner_worker())
     app["demand_worker"] = asyncio.create_task(demand_monitor_worker())
