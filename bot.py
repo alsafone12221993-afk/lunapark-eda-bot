@@ -4237,9 +4237,9 @@ async def build_orders_admin_text(force_refresh: bool = False) -> str:
     if data.get("errors"):
         lines.extend(["⚠️ Не все парки ответили:", *[f"• {item}" for item in data["errors"][:3]]])
     lines.append(f"Обновлено: {_fmt_activity_time(data.get('updated_at'))} (МСК).")
-    result = "\\n".join(lines)
+    result = "\n".join(lines);
     if len(result) > 3900:
-        result = result[:3700] + "\\n\\n…Список сокращён из-за ограничения Telegram."
+        result = result[:3700] + "\n\n…Список сокращён из-за ограничения Telegram."
     return result
 
 async def build_orders_per_hour_spb_msk_text() -> str:
