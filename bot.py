@@ -396,7 +396,7 @@ GOAL_DAYS = 14
 GOAL_BONUS = 500
 
 LUNAPARK_STUDY_URL = os.getenv("LUNAPARK_STUDY_URL", "https://t.me/LUNAPARK_study").strip()
-LUNAPARK_CHAT_URL = os.getenv("LUNAPARK_CHAT_URL", "https://t.me/LUNAPARK_chat").strip()
+LUNAPARK_CHAT_URL = "https://t.me/+mdk_HE6h8DYyZDg6"
 MSK_TZ = timezone(timedelta(hours=3))
 SUPPORT_CHAT_URL = "https://t.me/LUNAPARK_DR"
 SUPPORT_CHAT_USERNAME = "@LUNAPARK_DR"
