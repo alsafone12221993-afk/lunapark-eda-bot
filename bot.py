@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import random
+import shutil
 import re
 import time
 import urllib.parse
@@ -346,24 +347,46 @@ CITY_LIST_ENUM_MAP: dict[str, int] = {
     "сызрань": 5339053,
 }
 
-USERS_FILE = "users_db.json"
-APPS_FILE = "applications.json"
-DRIVERS_CACHE_FILE = "drivers_cache.json"
-CLIENT_LEADS_FILE = "client_leads.json"
-AMO_HELP_SESSIONS_FILE = "amo_help_sessions.json"
+# Все пользовательские данные хранятся в DATA_DIR. На Bothost укажи постоянный
+# volume, смонтированный именно в /app/data. Без volume папка переживёт рестарт
+# процесса, но не гарантирует сохранность при пересоздании контейнера.
+DATA_DIR = os.path.abspath(os.getenv("DATA_DIR", "/app/data").strip() or "/app/data")
+os.makedirs(DATA_DIR, exist_ok=True)
+
+
+def _data_file(filename: str) -> str:
+    """Переносит старый JSON из рабочей папки в DATA_DIR только если целевой файл отсутствует."""
+    target = os.path.join(DATA_DIR, filename)
+    legacy = os.path.abspath(filename)
+    if os.path.abspath(target) != legacy and not os.path.exists(target) and os.path.isfile(legacy):
+        try:
+            shutil.copy2(legacy, target)
+            print(f"[DATA] Перенесена копия старого файла {filename} -> {target}", flush=True)
+        except Exception as exc:
+            # Не затираем и не удаляем исходник: ошибка будет видна в логах.
+            print(f"[DATA] ОШИБКА переноса {filename}: {exc}", flush=True)
+            raise
+    return target
+
+
+USERS_FILE = _data_file("users_db.json")
+APPS_FILE = _data_file("applications.json")
+DRIVERS_CACHE_FILE = _data_file("drivers_cache.json")
+CLIENT_LEADS_FILE = _data_file("client_leads.json")
+AMO_HELP_SESSIONS_FILE = _data_file("amo_help_sessions.json")
 # Сколько часов после обращения «Помощь» сообщения курьера уходят менеджеру в сделку amoCRM.
 AMO_HELP_SESSION_TTL_SEC = int(float(os.getenv("AMO_HELP_SESSION_HOURS", "12")) * 3600)
-CRM_ENTITY_MAP_FILE = "crm_entity_map.json"
-STATES_FILE = "user_states.json"
-DELAYED_TASKS_FILE = "delayed_notifications.json"
-LIVE_CHATS_FILE = "live_chats.json"
-EPHEMERAL_MSGS_FILE = "ephemeral_messages.json"
-ADMIN_CONFIG_FILE = "admin_config.json"
-PENDING_DEMANDS_FILE = "pending_demands.json"
-AUTH_GUARD_FILE = "auth_guard.json"
-PHONE_OWNERS_FILE = "phone_owners.json"
-BOT_ACTIVITY_FILE = "bot_user_activity.json"
-BROADCAST_HISTORY_FILE = "broadcast_history.json"
+CRM_ENTITY_MAP_FILE = _data_file("crm_entity_map.json")
+STATES_FILE = _data_file("user_states.json")
+DELAYED_TASKS_FILE = _data_file("delayed_notifications.json")
+LIVE_CHATS_FILE = _data_file("live_chats.json")
+EPHEMERAL_MSGS_FILE = _data_file("ephemeral_messages.json")
+ADMIN_CONFIG_FILE = _data_file("admin_config.json")
+PENDING_DEMANDS_FILE = _data_file("pending_demands.json")
+AUTH_GUARD_FILE = _data_file("auth_guard.json")
+PHONE_OWNERS_FILE = _data_file("phone_owners.json")
+BOT_ACTIVITY_FILE = _data_file("bot_user_activity.json")
+BROADCAST_HISTORY_FILE = _data_file("broadcast_history.json")
 
 FLEET_API_URL = "https://fleet-api.taxi.yandex.net"
 
