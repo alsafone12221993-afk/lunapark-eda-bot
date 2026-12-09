@@ -4125,24 +4125,51 @@ async def _fetch_park_orders_window(
     return orders
 
 
+def _extract_order_driver(order: dict[str, Any]) -> tuple[str, str]:
+    """Возвращает имя курьера и ID из структуры заказа Fleet API."""
+    profile = order.get("driver_profile") or order.get("driver") or {}
+    if not isinstance(profile, dict):
+        profile = {}
+    first = str(profile.get("first_name") or profile.get("name") or "").strip()
+    last = str(profile.get("last_name") or "").strip()
+    full = str(profile.get("full_name") or profile.get("display_name") or "").strip()
+    name = full or " ".join(x for x in (first, last) if x).strip()
+    driver_id = str(profile.get("id") or order.get("driver_id") or "").strip()
+    if not name:
+        name = str(order.get("driver_name") or order.get("courier_name") or "").strip()
+    return name or (f"Курьер {driver_id}" if driver_id else "Курьер не определён"), driver_id
+
+
+def _extract_order_local_date(order: dict[str, Any]) -> str | None:
+    raw_dt = order.get("ended_at") or order.get("completed_at") or order.get("created_at")
+    if not raw_dt:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw_dt).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(MSK_TZ).strftime("%d.%m.%Y")
+    except Exception:
+        return None
+
+
 async def build_orders_admin_text(force_refresh: bool = False) -> str:
+    """Заказы за 7 дней: по каждому дню — курьеры, число заказов и сумма цен."""
     now_mono = time.monotonic()
     cached = ADMIN_ORDERS_CACHE.get("data")
     if not force_refresh and cached and now_mono - float(ADMIN_ORDERS_CACHE.get("ts") or 0) < 60:
         data = cached
     else:
         now = datetime.now(timezone.utc)
-        cutoff_hour = now - timedelta(hours=1)
-        cutoff_week = now - timedelta(days=7)
-        cutoff_month = now - timedelta(days=30)
-        totals = {"hour": 0, "week": 0, "month": 0}
+        cutoff = now - timedelta(days=7)
+        daily: dict[str, dict[str, Any]] = {}
         errors: list[str] = []
         parks_ok = 0
         async with aiohttp.ClientSession() as session:
             for park in PARKS_CONFIG:
                 try:
                     orders = await _fetch_park_orders_window(
-                        session, park, cutoff_month, now, date_field="ended_at", completed_only=True
+                        session, park, cutoff, now, date_field="ended_at", completed_only=True
                     )
                     parks_ok += 1
                     seen_ids: set[str] = set()
@@ -4154,27 +4181,27 @@ async def build_orders_admin_text(force_refresh: bool = False) -> str:
                             seen_ids.add(order_id)
                         if not _is_completed_order_status(str(order.get("status") or "complete")):
                             continue
-                        raw_dt = order.get("ended_at")
-                        order_dt = None
-                        if raw_dt:
-                            try:
-                                order_dt = datetime.fromisoformat(str(raw_dt).replace("Z", "+00:00"))
-                                if order_dt.tzinfo is None:
-                                    order_dt = order_dt.replace(tzinfo=timezone.utc)
-                                order_dt = order_dt.astimezone(timezone.utc)
-                            except Exception:
-                                order_dt = None
-                        if order_dt is None:
-                            # Completed orders without ended_at are not attributed to a time window.
+                        day = _extract_order_local_date(order)
+                        if not day:
                             continue
-                        if order_dt >= cutoff_month: totals["month"] += 1
-                        if order_dt >= cutoff_week: totals["week"] += 1
-                        if order_dt >= cutoff_hour: totals["hour"] += 1
+                        bucket = daily.setdefault(day, {"count": 0, "price": 0.0, "priced": 0, "drivers": {}})
+                        driver_name, driver_id = _extract_order_driver(order)
+                        price = _extract_order_price(order)
+                        bucket["count"] += 1
+                        if price > 0:
+                            bucket["price"] += price
+                            bucket["priced"] += 1
+                        key = driver_id or driver_name
+                        driver = bucket["drivers"].setdefault(key, {"name": driver_name, "count": 0, "price": 0.0, "priced": 0})
+                        driver["count"] += 1
+                        if price > 0:
+                            driver["price"] += price
+                            driver["priced"] += 1
                 except Exception as exc:
                     logger.warning("Не удалось получить заказы парка %s: %s", park.get("name"), exc)
-                    errors.append(f"{park.get('name')}: {str(exc)[:180]}")
+                    errors.append(f"{park.get('name')}: {str(exc)[:160]}")
         data = {
-            "totals": totals,
+            "daily": daily,
             "errors": errors,
             "parks_ok": parks_ok,
             "parks_total": len(PARKS_CONFIG),
@@ -4182,31 +4209,38 @@ async def build_orders_admin_text(force_refresh: bool = False) -> str:
         }
         ADMIN_ORDERS_CACHE["ts"] = now_mono
         ADMIN_ORDERS_CACHE["data"] = data
-    totals = data["totals"]
-    if data.get("parks_ok", 0) > 0:
-        hour_value = str(totals["hour"])
-        week_value = str(totals["week"])
-        month_value = str(totals["month"])
-    else:
-        hour_value = week_value = month_value = "нет данных"
-    lines = [
-        "📦 ЗАКАЗЫ ВСЕХ КУРЬЕРОВ ЛУНАПАРКЕ",
-        "",
-        f"⏱ За последний час: {hour_value}",
-        f"📅 За последние 7 дней: {week_value}",
-        f"🗓 За последние 30 дней: {month_value}",
-        "",
-        "В расчёт входят выполненные заказы всех курьеров парка. Периоды скользящие, отсчёт от текущего момента.",
-        f"Обновлено: {_fmt_activity_time(data.get('updated_at'))} (МСК).",
-    ]
-    if data.get("errors"):
-        lines.append("")
-        lines.append(f"⚠️ Данные получены по паркам: {data.get('parks_ok')}/{data.get('parks_total')}.")
-        lines.extend(f"• {item}" for item in data["errors"][:3])
-    elif not data.get("parks_ok"):
-        lines.extend(["", "⚠️ Данные из Fleet API не получены. Числа не подставляются и не заменяются тестовыми значениями."])
-    return "\n".join(lines)
 
+    lines = ["📦 ЗАКАЗЫ ПО ДНЯМ — ПОСЛЕДНИЕ 7 ДНЕЙ", ""]
+    daily = data.get("daily") if isinstance(data.get("daily"), dict) else {}
+    if not data.get("parks_ok"):
+        lines.append("⚠️ Не удалось получить заказы из Fleet API. Проверь подключение и ключи парка.")
+    elif not daily:
+        lines.append("За последние 7 дней выполненных заказов не найдено.")
+    else:
+        for day in sorted(daily.keys(), key=lambda x: datetime.strptime(x, "%d.%m.%Y"), reverse=True):
+            bucket = daily[day]
+            total_price = float(bucket.get("price") or 0)
+            priced = int(bucket.get("priced") or 0)
+            count = int(bucket.get("count") or 0)
+            price_text = f"{total_price:,.0f} ₽".replace(",", " ") if priced else "нет данных"
+            lines.append(f"📅 {day} — {count} заказов · сумма цен: {price_text}")
+            if priced < count:
+                lines.append(f"   ⚠️ Цена получена по {priced} из {count} заказов")
+            drivers = bucket.get("drivers") if isinstance(bucket.get("drivers"), dict) else {}
+            for driver in sorted(drivers.values(), key=lambda x: (-int(x.get("count") or 0), str(x.get("name") or ""))):
+                d_count = int(driver.get("count") or 0)
+                d_priced = int(driver.get("priced") or 0)
+                d_price = float(driver.get("price") or 0)
+                d_price_text = f"{d_price:,.0f} ₽".replace(",", " ") if d_priced else "цена не указана"
+                lines.append(f"   • {driver.get('name')}: {d_count} зак. · {d_price_text}")
+            lines.append("")
+    if data.get("errors"):
+        lines.extend(["⚠️ Не все парки ответили:", *[f"• {item}" for item in data["errors"][:3]]])
+    lines.append(f"Обновлено: {_fmt_activity_time(data.get('updated_at'))} (МСК).")
+    result = "\\n".join(lines)
+    if len(result) > 3900:
+        result = result[:3700] + "\\n\\n…Список сокращён из-за ограничения Telegram."
+    return result
 
 async def build_orders_per_hour_spb_msk_text() -> str:
     # Backward-compatible alias for older admin commands.
