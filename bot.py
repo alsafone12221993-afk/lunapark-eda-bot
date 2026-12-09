@@ -5336,7 +5336,7 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
             "💬 Чат курьеров Лунапарка\n\n"
             "Живое общение с коллегами: делись опытом, спрашивай совета, узнавай новости парка "
             "и находи напарников. Общаемся вежливо и помогаем друг другу 🤝",
-            reply_markup={"inline_keyboard": [[{"text": "💬 Открыть чат курьеров", "url": LUNAPARK_CHAT_URL}]]},
+            reply_markup={"inline_keyboard": [[{"text": "💬 Открыть чат курьеров", "url": "https://t.me/+mdk_HE6h8DYyZDg6"}]]},
         )
         return
 
