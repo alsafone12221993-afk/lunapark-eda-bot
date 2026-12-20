@@ -2860,44 +2860,71 @@ async def _post_fleet_with_retry(
                 "park_id": str(park.get("park_id") or ""),
             }
             request_payload = None
-        async with session.post(
-            url,
-            params=request_params,
-            headers=_yandex_headers(park),
-            json=request_payload,
-            timeout=25,
-        ) as resp:
-            text = await resp.text()
-            if resp.status == 429:
-                retry_after_hdr = resp.headers.get("Retry-After")
+        try:
+            async with session.post(
+                url,
+                params=request_params,
+                headers=_yandex_headers(park),
+                json=request_payload,
+                timeout=aiohttp.ClientTimeout(total=25),
+            ) as resp:
+                response_text = await resp.text()
+                logger.info(
+                    "Fleet API response: endpoint=%s status=%s attempt=%s/%s body_preview=%r",
+                    path, resp.status, attempt + 1, max_attempts, response_text[:350],
+                )
+                if resp.status == 429:
+                    retry_after_hdr = resp.headers.get("Retry-After")
+                    try:
+                        wait_sec = max(1.5, float(retry_after_hdr)) if retry_after_hdr else 1.5 * (2 ** attempt)
+                    except (TypeError, ValueError):
+                        wait_sec = 1.5 * (2 ** attempt)
+                    last_err = "HTTP 429"
+                    logger.warning(
+                        "Fleet API rate limit: endpoint=%s attempt=%s/%s retry_after=%s",
+                        path, attempt + 1, max_attempts, wait_sec,
+                    )
+                    if attempt + 1 < max_attempts:
+                        await asyncio.sleep(wait_sec)
+                        continue
+                    break
+                if resp.status == 403:
+                    logger.error(
+                        "Fleet API authorization rejected: endpoint=%s park_id_present=%s "
+                        "client_id_present=%s fleet_key_present=%s",
+                        path, bool(park.get("park_id")), bool(park.get("client_id")),
+                        bool(park.get("api_key")),
+                    )
+                    raise RuntimeError(
+                        f"Fleet API HTTP 403 on {path}: access denied; response={response_text[:350]!r}"
+                    )
+                if resp.status != 200:
+                    raise RuntimeError(
+                        f"Fleet API HTTP {resp.status} on {path}: {response_text[:350]!r}"
+                    )
                 try:
-                    wait_sec = max(1.5, float(retry_after_hdr)) if retry_after_hdr else 1.5 * (2 ** attempt)
-                except ValueError:
-                    wait_sec = 1.5 * (2 ** attempt)
-                last_err = "HTTP 429"
-                await asyncio.sleep(wait_sec)
+                    return json.loads(response_text)
+                except (json.JSONDecodeError, TypeError) as exc:
+                    logger.exception(
+                        "Fleet API returned invalid JSON: endpoint=%s exception_type=%s exception=%r",
+                        path, type(exc).__name__, exc,
+                    )
+                    raise RuntimeError(
+                        f"Fleet API invalid JSON on {path}: {type(exc).__name__}: {exc!r}"
+                    ) from exc
+        except (asyncio.TimeoutError, aiohttp.ClientError) as exc:
+            last_err = f"{type(exc).__name__}: {exc!r}"
+            logger.warning(
+                "Fleet API transport failure: endpoint=%s attempt=%s/%s exception_type=%s exception=%r",
+                path, attempt + 1, max_attempts, type(exc).__name__, exc,
+            )
+            if attempt + 1 < max_attempts:
+                await asyncio.sleep(min(2 ** attempt, 8))
                 continue
-            if resp.status == 403:
-                logger.error(
-                    "Fleet API 403: park_id_present=%s client_id_present=%s fleet_key_present=%s "
-                    "park_id_length=%s client_id_length=%s fleet_key_length=%s",
-                    bool(park.get("park_id")),
-                    bool(park.get("client_id")),
-                    bool(park.get("api_key")),
-                    len(park.get("park_id", "")),
-                    len(park.get("client_id", "")),
-                    len(park.get("api_key", "")),
-                )
-                raise RuntimeError(
-                    "Fleet API HTTP 403: Яндекс отклонил Client ID или Fleet API key. "
-                    "Проверьте YANDEX_PARK_ID, YANDEX_CLIENT_ID и YANDEX_FLEET_API_KEY "
-                    "(это отдельный ключ Fleet API, не ключ YandexGPT). "
-                    + text[:180]
-                )
-            if resp.status != 200:
-                raise RuntimeError(f"HTTP {resp.status}: {text[:250]}")
-            return json.loads(text)
-    raise RuntimeError(last_err or "HTTP 429")
+            raise RuntimeError(
+                f"Fleet API transport failure on {path}: {type(exc).__name__}: {exc!r}"
+            ) from exc
+    raise RuntimeError(last_err or "Fleet API request failed")
 
 
 async def _fetch_drivers_page(
