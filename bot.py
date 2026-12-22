@@ -411,7 +411,7 @@ THERMOBOX_TEXT = (
 )
 SUPPORT_PHONE_DISPLAY = "+7 (999) 515-70-42"
 INCOME_CACHE: dict[str, dict[str, Any]] = {}
-INCOME_TTL_SEC = 60
+INCOME_TTL_SEC = 300
 ORDER_DISTANCES_FILE = "order_distances.json"
 # Сколько заказов без расстояния за одно обновление статистики догружаем через трек заказа.
 TRACK_FETCH_LIMIT = int(os.getenv("TRACK_FETCH_LIMIT", "20"))
@@ -427,7 +427,7 @@ ADMIN_ORDERS_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
 DRIVER_STATS_TTL_SEC = 180
 
 DRIVER_FINES_CACHE: dict[str, dict[str, Any]] = {}
-DRIVER_FINES_TTL_SEC = 180
+DRIVER_FINES_TTL_SEC = 300
 
 # Ограничиваем параллельные запросы к Fleet API при массовом использовании.
 FLEET_REQUEST_CONCURRENCY = max(1, min(8, int(os.getenv("FLEET_REQUEST_CONCURRENCY", "4"))))
@@ -3305,8 +3305,9 @@ async def _get_driver_adjustments_list(
     if not force_refresh and cached and (now_mono - cached["ts"]) < DRIVER_FINES_TTL_SEC:
         return cached["lines"]
 
-    now = datetime.now(timezone.utc)
-    dt_from = now - timedelta(days=30)
+    now_local = datetime.now(MSK_TZ)
+    now = now_local.astimezone(timezone.utc)
+    dt_from = now_local.replace(day=1, hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
 
     payload = {
         "query": {
@@ -4234,14 +4235,15 @@ def _extract_order_local_date(order: dict[str, Any]) -> str | None:
 
 
 async def build_orders_admin_text(force_refresh: bool = False) -> str:
-    """Заказы за 7 дней: по каждому дню — курьеры, число заказов и сумма цен."""
+    """Выполненные заказы за текущий день по курьерам и сумме цен."""
     now_mono = time.monotonic()
     cached = ADMIN_ORDERS_CACHE.get("data")
-    if not force_refresh and cached and now_mono - float(ADMIN_ORDERS_CACHE.get("ts") or 0) < 60:
+    if not force_refresh and cached and now_mono - float(ADMIN_ORDERS_CACHE.get("ts") or 0) < 300:
         data = cached
     else:
-        now = datetime.now(timezone.utc)
-        cutoff = now - timedelta(days=7)
+        now_local = datetime.now(MSK_TZ)
+        now = now_local.astimezone(timezone.utc)
+        cutoff = now_local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
         daily: dict[str, dict[str, Any]] = {}
         errors: list[str] = []
         parks_ok = 0
@@ -4290,12 +4292,12 @@ async def build_orders_admin_text(force_refresh: bool = False) -> str:
         ADMIN_ORDERS_CACHE["ts"] = now_mono
         ADMIN_ORDERS_CACHE["data"] = data
 
-    lines = ["📦 ЗАКАЗЫ ПО ДНЯМ — ПОСЛЕДНИЕ 7 ДНЕЙ", ""]
+    lines = ["📦 ЗАКАЗЫ — СЕГОДНЯ", ""]
     daily = data.get("daily") if isinstance(data.get("daily"), dict) else {}
     if not data.get("parks_ok"):
         lines.append("⚠️ Не удалось получить заказы из Fleet API. Проверь подключение и ключи парка.")
     elif not daily:
-        lines.append("За последние 7 дней выполненных заказов не найдено.")
+        lines.append("Сегодня выполненных заказов не найдено.")
     else:
         for day in sorted(daily.keys(), key=lambda x: datetime.strptime(x, "%d.%m.%Y"), reverse=True):
             bucket = daily[day]
@@ -4732,13 +4734,15 @@ async def _get_driver_income(
     if not force_refresh and cached and (now_mono - cached["ts"]) < INCOME_TTL_SEC:
         return cached["data"]
 
-    now = datetime.now(timezone.utc)
-    month_ago = now - timedelta(days=30)
-    week_ago = now - timedelta(days=7)
-    prev_week_start = now - timedelta(days=14)
-    day_start = datetime.now(MSK_TZ).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+    now_local = datetime.now(MSK_TZ)
+    now = now_local.astimezone(timezone.utc)
+    day_start = now_local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+    week_start = (now_local - timedelta(days=now_local.weekday())).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    ).astimezone(timezone.utc)
+    month_start = now_local.replace(day=1, hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
 
-    txs = await _fetch_driver_transactions(session, park, driver_id, month_ago, now)
+    txs = await _fetch_driver_transactions(session, park, driver_id, month_start, now)
 
     totals = {"today": 0.0, "week": 0.0, "prev_week": 0.0, "month": 0.0}
     weekday_sums: dict[int, float] = defaultdict(float)
@@ -4760,10 +4764,10 @@ async def _get_driver_income(
             continue
         used += 1
         totals["month"] += amount
-        if dt >= week_ago:
+        if dt >= month_start:
+            totals["month"] += amount
+        if dt >= week_start:
             totals["week"] += amount
-        elif dt >= prev_week_start:
-            totals["prev_week"] += amount
         if dt >= day_start:
             totals["today"] += amount
         local = dt.astimezone(MSK_TZ)
@@ -4835,7 +4839,7 @@ async def show_courier_income(chat_id: int | str, driver: dict[str, Any]) -> Non
     park = get_park_by_id(driver["park_id"])
     try:
         async with aiohttp.ClientSession() as session:
-            inc = await _get_driver_income(session, park, driver["id"], force_refresh=True)
+            inc = await _get_driver_income(session, park, driver["id"], force_refresh=False)
     except Exception:
         logger.exception("Не удалось загрузить доход курьера %s", driver.get("id"))
         await tg_send_text(
@@ -6054,7 +6058,7 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
         park = get_park_by_id(driver["park_id"])
         try:
             async with aiohttp.ClientSession() as session:
-                lines = await _get_driver_adjustments_list(session, park, driver["id"], force_refresh=True)
+                lines = await _get_driver_adjustments_list(session, park, driver["id"], force_refresh=False)
         except Exception:
             lines = []
 
