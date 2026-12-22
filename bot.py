@@ -4349,8 +4349,10 @@ async def _build_orders_admin_text_impl(force_refresh: bool = False) -> str:
             ADMIN_ORDERS_CACHE["ts"] = time.time()
             ADMIN_ORDERS_CACHE["data"] = data
 
-    lines = ["📦 ЗАКАЗЫ — СЕГОДНЯ", ""]
-    daily = data.get("daily") if isinstance(data.get("daily"), dict) else {}
+    today_key = datetime.now(MSK_TZ).strftime("%d.%m.%Y")
+    lines = [f"📦 ЗАКАЗЫ — {today_key}", ""]
+    daily_all = data.get("daily") if isinstance(data.get("daily"), dict) else {}
+    daily = {today_key: daily_all[today_key]} if today_key in daily_all else {}
     if not data.get("parks_ok"):
         lines.append("⚠️ Не удалось получить заказы из Fleet API. Проверь подключение и ключи парка.")
     elif not daily:
@@ -4510,14 +4512,22 @@ async def collect_demand_snapshot(force_refresh: bool = True) -> tuple[dict[str,
 
 
 async def collect_price_demand_snapshot(
-    min_order_price: float = 200.0,
+    min_hourly_earnings: float = 500.0,
+    required_share: float = 0.70,
     period_minutes: int = 60,
-) -> tuple[dict[str, dict[str, float | int]], list[str]]:
-    """Ручная проверка спроса в админке по стоимости заказов; фонового мониторинга не касается."""
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Оценивает спрос по доле работающих курьеров, заработавших за последний час не менее порога."""
     now = datetime.now(timezone.utc)
     period_start = now - timedelta(minutes=period_minutes)
-    stats: dict[str, dict[str, float | int]] = {
-        city: {"orders": 0, "priced": 0, "elevated": 0, "sum": 0.0, "max": 0.0, "missing_price": 0}
+    stats: dict[str, dict[str, Any]] = {
+        city: {
+            "working": set(),
+            "earnings": {},
+            "qualified": 0,
+            "total_earnings": 0.0,
+            "orders": 0,
+            "missing_price": 0,
+        }
         for city in ("Санкт-Петербург", "Москва")
     }
     errors: list[str] = []
@@ -4526,13 +4536,6 @@ async def collect_price_demand_snapshot(
     async with aiohttp.ClientSession() as session:
         for park in PARKS_CONFIG:
             try:
-                # Сначала заказы: спрос не должен ждать принудительную загрузку всех курьеров.
-                orders = await _fetch_park_orders_window(
-                    session, park, period_start, now, date_field="booked_at", completed_only=False
-                )
-                successful_parks += 1
-
-                # Город из заказа приоритетнее; кэш профилей — необязательный fallback.
                 city_by_driver: dict[str, str] = {}
                 try:
                     drivers = await get_cached_drivers(session, park, force_refresh=False)
@@ -4542,13 +4545,22 @@ async def collect_price_demand_snapshot(
                         profile = item.get("driver_profile") or {}
                         driver_id = str(profile.get("id") or "").strip()
                         city = _normalize_city_key(str(profile.get("city") or ""))
-                        if driver_id and city in stats:
-                            city_by_driver[driver_id] = city
+                        if not driver_id or city not in stats:
+                            continue
+                        city_by_driver[driver_id] = city
+                        if str(profile.get("work_status") or "").strip().lower() == "working":
+                            stats[city]["working"].add(f'{park.get("park_id", "")}:{driver_id}')
                 except Exception as drivers_exc:
                     logger.warning(
-                        "Проверка спроса: не удалось загрузить fallback-города курьеров: %s",
+                        "Проверка спроса: не удалось загрузить список работающих курьеров: %s",
                         drivers_exc,
                     )
+
+                # Считаем фактически завершённые заказы за последний час.
+                orders = await _fetch_park_orders_window(
+                    session, park, period_start, now, date_field="ended_at", completed_only=True
+                )
+                successful_parks += 1
                 seen_ids: set[str] = set()
                 for order in orders:
                     if not isinstance(order, dict):
@@ -4558,33 +4570,47 @@ async def collect_price_demand_snapshot(
                         continue
                     if order_id:
                         seen_ids.add(order_id)
-                    if _is_completed_order_status(str(order.get("status") or "")):
+                    if not _is_completed_order_status(str(order.get("status") or "complete")):
                         continue
 
                     profile = order.get("driver_profile") or {}
-                    raw_city = order.get("city") or order.get("city_name") or profile.get("city")
-                    city = _normalize_city_key(str(raw_city or ""))
+                    driver_id = str(profile.get("id") or order.get("driver_id") or "").strip()
+                    city = _normalize_city_key(str(
+                        order.get("city") or order.get("city_name") or profile.get("city") or ""
+                    ))
                     if city not in stats:
-                        driver_id = str(profile.get("id") or order.get("driver_id") or "").strip()
                         city = city_by_driver.get(driver_id, "")
-                    if city not in stats:
+                    if city not in stats or not driver_id:
                         continue
 
-                    bucket = stats[city]
-                    bucket["orders"] = int(bucket["orders"]) + 1
+                    driver_key = f'{park.get("park_id", "")}:{driver_id}'
+                    # Если список профилей недоступен, используем курьеров с заказами как резервный знаменатель.
+                    stats[city]["working"].add(driver_key)
+                    stats[city]["orders"] += 1
                     price = _extract_order_price(order)
                     if price <= 0:
-                        bucket["missing_price"] = int(bucket["missing_price"]) + 1
+                        stats[city]["missing_price"] += 1
                         continue
-                    bucket["priced"] = int(bucket["priced"]) + 1
-                    bucket["sum"] = float(bucket["sum"]) + price
-                    bucket["max"] = max(float(bucket["max"]), price)
-                    if price >= min_order_price:
-                        bucket["elevated"] = int(bucket["elevated"]) + 1
+                    earnings = stats[city]["earnings"]
+                    earnings[driver_key] = float(earnings.get(driver_key, 0.0)) + price
+                    stats[city]["total_earnings"] += price
             except Exception as exc:
                 message = f"{park.get('name', 'Парк')}: {exc}"
                 errors.append(message)
-                logger.warning("Проверка спроса по цене в парке %s не удалась: %s", park.get("name"), exc)
+                logger.warning("Проверка спроса по часовому заработку в парке %s не удалась: %s", park.get("name"), exc)
+
+    for city, item in stats.items():
+        working_ids = item["working"]
+        earnings = item["earnings"]
+        total = len(working_ids)
+        qualified = sum(1 for driver_id in working_ids if float(earnings.get(driver_id, 0.0)) >= min_hourly_earnings)
+        item["working"] = total
+        item["qualified"] = qualified
+        item["share"] = qualified / total if total else 0.0
+        item["average"] = float(item["total_earnings"]) / total if total else 0.0
+        item["threshold"] = min_hourly_earnings
+        item["required_share"] = required_share
+        item["demand"] = bool(total and qualified / total >= required_share)
 
     if successful_parks == 0 and not errors:
         errors.append("Не настроены парки для проверки.")
@@ -5772,34 +5798,40 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
     if is_super and norm_cmd in ("проверить спрос", "спрос"):
         await send_ephemeral_text(
             chat_id,
-            "⏳ Проверяю стоимость активных заказов за последний час по СПб и Москве…",
+            "⏳ Считаю заработок курьеров за последний час по СПб и Москве…",
             reply_markup=kb_admin_menu(True),
             ttl_sec=30,
         )
         try:
             demand_stats, demand_errors = await collect_price_demand_snapshot(
-                min_order_price=200.0,
+                min_hourly_earnings=500.0,
+                required_share=0.70,
                 period_minutes=60,
             )
             report = [
-                "📊 ПРОВЕРКА СПРОСА ПО СТОИМОСТИ ЗАКАЗОВ",
-                "Период: последний час",
-                "Сигнал: минимум 3 активных заказа стоимостью от 200 ₽",
+                "📊 ПРОВЕРКА СПРОСА ПО ЧАСОВОМУ ЗАРАБОТКУ",
+                "Период: последний час · порог: 500 ₽ на курьера",
+                "Спрос: от 70% работающих курьеров зарабатывают от 500 ₽/час",
                 "",
             ]
             for city_name in ("Санкт-Петербург", "Москва"):
                 item = demand_stats.get(city_name, {})
+                working = int(item.get("working") or 0)
+                qualified = int(item.get("qualified") or 0)
+                share = float(item.get("share") or 0.0)
+                average = float(item.get("average") or 0.0)
+                total_earnings = float(item.get("total_earnings") or 0.0)
                 orders = int(item.get("orders") or 0)
-                priced = int(item.get("priced") or 0)
-                elevated = int(item.get("elevated") or 0)
                 missing = int(item.get("missing_price") or 0)
-                average = float(item.get("sum") or 0) / priced if priced else 0.0
-                maximum = float(item.get("max") or 0)
-                report.append(f"{'🔥' if elevated >= 3 else '▫️'} {city_name}")
-                report.append(f"   Активных заказов: {orders}")
-                report.append(f"   С ценой: {priced} · без цены: {missing}")
-                report.append(f"   От 200 ₽: {elevated} · средняя цена: {average:.0f} ₽ · максимум: {maximum:.0f} ₽")
-                if elevated >= 3:
+                demand = bool(item.get("demand"))
+                report.append(f"{'🔥 СПРОС' if demand else '▫️ Порог не достигнут'} — {city_name}")
+                report.append(f"   Курьеров в расчёте: {working}")
+                report.append(f"   Заработали от 500 ₽: {qualified} ({share:.0%})")
+                report.append(f"   Средний заработок на курьера: {average:.0f} ₽/час")
+                report.append(f"   Общая сумма заказов: {total_earnings:.0f} ₽ · выполнено заказов: {orders}")
+                if missing:
+                    report.append(f"   ⚠️ Заказов без цены: {missing}")
+                if demand:
                     sent = await notify_superadmin_about_demand(city_name, DEMAND_RATE_RUB_PER_HOUR)
                     if sent:
                         report.append("   Запрос на согласование рассылки отправлен.")
@@ -5810,8 +5842,6 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
                             if recipients else
                             "   Нет получателей с сохранённым городом — рассылка недоступна."
                         )
-                else:
-                    report.append("   Порог не достигнут: нужно минимум 3 заказа по 200 ₽ или выше.")
                 report.append("")
             if demand_errors:
                 report.extend(["⚠️ Ошибки при обращении к парку:"])
