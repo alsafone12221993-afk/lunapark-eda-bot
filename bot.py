@@ -429,6 +429,10 @@ DRIVER_STATS_TTL_SEC = 180
 DRIVER_FINES_CACHE: dict[str, dict[str, Any]] = {}
 DRIVER_FINES_TTL_SEC = 180
 
+# Ограничиваем параллельные запросы к Fleet API при массовом использовании.
+FLEET_REQUEST_CONCURRENCY = max(1, min(8, int(os.getenv("FLEET_REQUEST_CONCURRENCY", "4"))))
+FLEET_REQUEST_SEMAPHORE = asyncio.Semaphore(FLEET_REQUEST_CONCURRENCY)
+
 PENDING_PROFILES: dict[str, list[dict[str, Any]]] = {}
 _FILE_LOCKS: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 _STATS_LOCKS: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -2861,57 +2865,58 @@ async def _post_fleet_with_retry(
             }
             request_payload = None
         try:
-            async with session.post(
-                url,
-                params=request_params,
-                headers=_yandex_headers(park),
-                json=request_payload,
-                timeout=aiohttp.ClientTimeout(total=25),
-            ) as resp:
-                response_text = await resp.text()
-                logger.info(
-                    "Fleet API response: endpoint=%s status=%s attempt=%s/%s body_preview=%r",
-                    path, resp.status, attempt + 1, max_attempts, response_text[:350],
-                )
-                if resp.status == 429:
-                    retry_after_hdr = resp.headers.get("Retry-After")
+            async with FLEET_REQUEST_SEMAPHORE:
+                async with session.post(
+                    url,
+                    params=request_params,
+                    headers=_yandex_headers(park),
+                    json=request_payload,
+                    timeout=aiohttp.ClientTimeout(total=25),
+                ) as resp:
+                    response_text = await resp.text()
+                    logger.info(
+                        "Fleet API response: endpoint=%s status=%s attempt=%s/%s body_preview=%r",
+                        path, resp.status, attempt + 1, max_attempts, response_text[:350],
+                    )
+                    if resp.status == 429:
+                        retry_after_hdr = resp.headers.get("Retry-After")
+                        try:
+                            wait_sec = max(1.5, float(retry_after_hdr)) if retry_after_hdr else 1.5 * (2 ** attempt)
+                        except (TypeError, ValueError):
+                            wait_sec = 1.5 * (2 ** attempt)
+                        last_err = "HTTP 429"
+                        logger.warning(
+                            "Fleet API rate limit: endpoint=%s attempt=%s/%s retry_after=%s",
+                            path, attempt + 1, max_attempts, wait_sec,
+                        )
+                        if attempt + 1 < max_attempts:
+                            await asyncio.sleep(wait_sec)
+                            continue
+                        break
+                    if resp.status == 403:
+                        logger.error(
+                            "Fleet API authorization rejected: endpoint=%s park_id_present=%s "
+                            "client_id_present=%s fleet_key_present=%s",
+                            path, bool(park.get("park_id")), bool(park.get("client_id")),
+                            bool(park.get("api_key")),
+                        )
+                        raise RuntimeError(
+                            f"Fleet API HTTP 403 on {path}: access denied; response={response_text[:350]!r}"
+                        )
+                    if resp.status != 200:
+                        raise RuntimeError(
+                            f"Fleet API HTTP {resp.status} on {path}: {response_text[:350]!r}"
+                        )
                     try:
-                        wait_sec = max(1.5, float(retry_after_hdr)) if retry_after_hdr else 1.5 * (2 ** attempt)
-                    except (TypeError, ValueError):
-                        wait_sec = 1.5 * (2 ** attempt)
-                    last_err = "HTTP 429"
-                    logger.warning(
-                        "Fleet API rate limit: endpoint=%s attempt=%s/%s retry_after=%s",
-                        path, attempt + 1, max_attempts, wait_sec,
-                    )
-                    if attempt + 1 < max_attempts:
-                        await asyncio.sleep(wait_sec)
-                        continue
-                    break
-                if resp.status == 403:
-                    logger.error(
-                        "Fleet API authorization rejected: endpoint=%s park_id_present=%s "
-                        "client_id_present=%s fleet_key_present=%s",
-                        path, bool(park.get("park_id")), bool(park.get("client_id")),
-                        bool(park.get("api_key")),
-                    )
-                    raise RuntimeError(
-                        f"Fleet API HTTP 403 on {path}: access denied; response={response_text[:350]!r}"
-                    )
-                if resp.status != 200:
-                    raise RuntimeError(
-                        f"Fleet API HTTP {resp.status} on {path}: {response_text[:350]!r}"
-                    )
-                try:
-                    return json.loads(response_text)
-                except (json.JSONDecodeError, TypeError) as exc:
-                    logger.exception(
-                        "Fleet API returned invalid JSON: endpoint=%s exception_type=%s exception=%r",
-                        path, type(exc).__name__, exc,
-                    )
-                    raise RuntimeError(
-                        f"Fleet API invalid JSON on {path}: {type(exc).__name__}: {exc!r}"
-                    ) from exc
+                        return json.loads(response_text)
+                    except (json.JSONDecodeError, TypeError) as exc:
+                        logger.exception(
+                            "Fleet API returned invalid JSON: endpoint=%s exception_type=%s exception=%r",
+                            path, type(exc).__name__, exc,
+                        )
+                        raise RuntimeError(
+                            f"Fleet API invalid JSON on {path}: {type(exc).__name__}: {exc!r}"
+                        ) from exc
         except (asyncio.TimeoutError, aiohttp.ClientError) as exc:
             last_err = f"{type(exc).__name__}: {exc!r}"
             logger.warning(
@@ -3327,7 +3332,7 @@ async def _get_driver_adjustments_list(
 
     for ep in endpoints:
         try:
-            data = await _post_fleet_with_retry(session, park, ep, payload)
+            data = await _post_fleet_with_retry(session, park, ep, payload, max_attempts=2)
             raw_tx = data.get("transactions") or data.get("items") or data.get("driver_transactions") or []
             if isinstance(raw_tx, list):
                 tx_list = [x for x in raw_tx if isinstance(x, dict)]
@@ -4462,21 +4467,29 @@ async def collect_price_demand_snapshot(
     async with aiohttp.ClientSession() as session:
         for park in PARKS_CONFIG:
             try:
-                drivers = await get_cached_drivers(session, park, force_refresh=True)
-                city_by_driver: dict[str, str] = {}
-                for item in drivers:
-                    if not isinstance(item, dict):
-                        continue
-                    profile = item.get("driver_profile") or {}
-                    driver_id = str(profile.get("id") or "").strip()
-                    city = _normalize_city_key(str(profile.get("city") or ""))
-                    if driver_id and city in stats:
-                        city_by_driver[driver_id] = city
-
+                # Сначала заказы: спрос не должен ждать принудительную загрузку всех курьеров.
                 orders = await _fetch_park_orders_window(
                     session, park, period_start, now, date_field="booked_at", completed_only=False
                 )
                 successful_parks += 1
+
+                # Город из заказа приоритетнее; кэш профилей — необязательный fallback.
+                city_by_driver: dict[str, str] = {}
+                try:
+                    drivers = await get_cached_drivers(session, park, force_refresh=False)
+                    for item in drivers:
+                        if not isinstance(item, dict):
+                            continue
+                        profile = item.get("driver_profile") or {}
+                        driver_id = str(profile.get("id") or "").strip()
+                        city = _normalize_city_key(str(profile.get("city") or ""))
+                        if driver_id and city in stats:
+                            city_by_driver[driver_id] = city
+                except Exception as drivers_exc:
+                    logger.warning(
+                        "Проверка спроса: не удалось загрузить fallback-города курьеров: %s",
+                        drivers_exc,
+                    )
                 seen_ids: set[str] = set()
                 for order in orders:
                     if not isinstance(order, dict):
@@ -4692,7 +4705,7 @@ async def _fetch_driver_transactions(
                 payload = dict(base_payload)
                 if cursor:
                     payload["cursor"] = cursor
-                data = await _post_fleet_with_retry(session, park, ep, payload)
+                data = await _post_fleet_with_retry(session, park, ep, payload, max_attempts=2)
                 raw_tx = data.get("transactions") or data.get("items") or data.get("driver_transactions") or []
                 batch = [x for x in raw_tx if isinstance(x, dict)] if isinstance(raw_tx, list) else []
                 result.extend(batch)
