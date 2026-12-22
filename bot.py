@@ -2792,6 +2792,31 @@ async def _fetch_order_track_km(
     return _points_distance_km(points)
 
 
+_ORDER_TRACK_REFRESH_TASKS: set[str] = set()
+
+
+def _schedule_order_track_refresh(park: dict[str, str], order_id: str) -> None:
+    cache_key = f"{park['park_id']}:{order_id}"
+    if cache_key in _ORDER_TRACK_REFRESH_TASKS:
+        return
+    _ORDER_TRACK_REFRESH_TASKS.add(cache_key)
+
+    async def _refresh() -> None:
+        try:
+            async with aiohttp.ClientSession() as session:
+                km = await _fetch_order_track_km(session, park, order_id)
+            known = _load_order_distances()
+            known[cache_key] = {"km": round(km, 3), "ts": time.time()}
+            _write_json(ORDER_DISTANCES_FILE, known)
+            logger.info("orders/track: фоновое расстояние сохранено order=%s km=%.3f", order_id, km)
+        except Exception as exc:
+            logger.warning("orders/track: фоновая загрузка не удалась order=%s: %s", order_id, exc)
+        finally:
+            _ORDER_TRACK_REFRESH_TASKS.discard(cache_key)
+
+    asyncio.create_task(_refresh())
+
+
 def _collect_distance_fields(obj: Any, path: str = "", depth: int = 0) -> list[tuple[str, Any]]:
     found: list[tuple[str, Any]] = []
     if depth > 4:
@@ -3303,38 +3328,27 @@ async def _get_driver_orders_stats(
                     logged_keys = True
                 pending.append((odt or now, oid, keys, order))
 
-        # Догружаем расстояние по трекам (самые свежие заказы первыми), результат кэшируем в файл.
+        # Не блокируем ответ статистики сетевыми запросами треков.
+        # Недостающие расстояния догружаются в фоне и попадут в кэш для следующего открытия.
         if pending:
             pending.sort(key=lambda x: x[0], reverse=True)
-            fetched = 0
-            changed = False
-            for odt, oid, keys, _ord in pending:
-                if fetched >= TRACK_FETCH_LIMIT:
+            scheduled = 0
+            for _odt, oid, _keys, _ord in pending:
+                if scheduled >= TRACK_FETCH_LIMIT:
                     break
                 ck = f"{park['park_id']}:{oid}"
                 prev = known_dist.get(ck)
-                if isinstance(prev, dict) and _safe_float(prev.get("km")) <= 0 and time.time() - float(prev.get("ts") or 0) < 6 * 3600:
+                if isinstance(prev, dict) and _safe_float(prev.get("km")) > 0:
                     continue
-                fetched += 1
-                try:
-                    km = await _fetch_order_track_km(session, park, oid)
-                except Exception as exc:
-                    logger.warning("orders/track: не удалось получить трек заказа %s: %s", oid, exc)
-                    break
-                known_dist[ck] = {"km": round(km, 3), "ts": time.time()}
-                changed = True
-                if km > 0:
-                    resolved.add(oid)
-                    for k in keys:
-                        agg[k]["km"] += km
-                        agg[k]["km_missing"] = max(0, agg[k]["km_missing"] - 1)
-                await asyncio.sleep(0.3)
-            if changed:
-                _write_json(ORDER_DISTANCES_FILE, known_dist)
+                if isinstance(prev, dict) and time.time() - float(prev.get("ts") or 0) < 6 * 3600:
+                    continue
+                _schedule_order_track_refresh(park, oid)
+                scheduled += 1
 
-            # Для заказов, где трек недоступен, считаем приблизительно по точкам маршрута.
-            for odt, oid, keys, ord_item in pending:
-                if oid in resolved:
+            # Пока трек загружается, используем приблизительное расстояние по точкам маршрута.
+            for _odt, oid, keys, ord_item in pending:
+                prev = known_dist.get(f"{park['park_id']}:{oid}")
+                if isinstance(prev, dict) and _safe_float(prev.get("km")) > 0:
                     continue
                 est = _estimate_order_distance_km(ord_item)
                 if est > 0:
