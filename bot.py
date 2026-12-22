@@ -7447,16 +7447,33 @@ async def on_startup(app: web.Application) -> None:
     if not TELEGRAM_BOT_TOKEN:
         logger.error("Не задан TELEGRAM_BOT_TOKEN. Для старого режима укажите его в переменных окружения.")
         return
-    async with aiohttp.ClientSession() as session:
-        if TELEGRAM_WEBHOOK_URL:
-            wh_payload: dict[str, Any] = {"url": TELEGRAM_WEBHOOK_URL, "allowed_updates": ["message", "edited_message", "callback_query", "my_chat_member"]}
-            if TELEGRAM_WEBHOOK_SECRET:
-                wh_payload["secret_token"] = TELEGRAM_WEBHOOK_SECRET
-            await tg_api(session, "setWebhook", wh_payload)
+    if TELEGRAM_WEBHOOK_URL:
+        try:
+            async with aiohttp.ClientSession() as session:
+                wh_payload: dict[str, Any] = {"url": TELEGRAM_WEBHOOK_URL, "allowed_updates": ["message", "edited_message", "callback_query", "my_chat_member"]}
+                if TELEGRAM_WEBHOOK_SECRET:
+                    wh_payload["secret_token"] = TELEGRAM_WEBHOOK_SECRET
+                await tg_api(session, "setWebhook", wh_payload)
             logger.info("Установлен Telegram webhook")
-        else:
-            await tg_api(session, "deleteWebhook", {"drop_pending_updates": False})
-            app["polling_task"] = asyncio.create_task(polling_loop())
+        except Exception as exc:
+            logger.exception(
+                "Не удалось установить Telegram webhook при старте; HTTP-сервер продолжит запуск: %s",
+                exc,
+            )
+    else:
+        # Telegram может быть временно недоступен из сети хостинга.
+        # Ошибка deleteWebhook не должна валить весь aiohttp-сервер.
+        try:
+            async with aiohttp.ClientSession() as session:
+                await tg_api(session, "deleteWebhook", {"drop_pending_updates": False})
+                logger.info("Telegram webhook удалён; запускаем polling")
+        except Exception as exc:
+            logger.warning(
+                "Не удалось выполнить deleteWebhook при старте: %s. "
+                "Запускаем polling — он будет повторять подключения автоматически.",
+                exc,
+            )
+        app["polling_task"] = asyncio.create_task(polling_loop())
 
 
 async def on_cleanup(app: web.Application) -> None:
