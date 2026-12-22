@@ -542,19 +542,87 @@ _POSTGRES_CACHE_KEY = "fleet_response_cache_v1"
 _POSTGRES_CACHE_WORKER_INTERVAL_SEC = 15
 
 
+async def _diagnose_postgres_network() -> tuple[bool, str]:
+    """Проверяет DNS и TCP до PostgreSQL без использования или вывода пароля."""
+    try:
+        parsed = urllib.parse.urlsplit(DATABASE_URL)
+        host = parsed.hostname
+        port = parsed.port or 5432
+        if not host:
+            logger.error("PostgreSQL диагностика: в DATABASE_URL не удалось определить hostname")
+            return False, "invalid_host"
+
+        loop = asyncio.get_running_loop()
+        try:
+            addresses = await asyncio.wait_for(
+                loop.getaddrinfo(host, port, type=__import__("socket").SOCK_STREAM),
+                timeout=5,
+            )
+        except Exception as exc:
+            logger.error(
+                "PostgreSQL диагностика: DNS не разрешился для host=%s port=%s; error=%s",
+                host, port, type(exc).__name__,
+            )
+            return False, "dns"
+
+        resolved = sorted({str(item[4][0]) for item in addresses if item and item[4]})
+        logger.info(
+            "PostgreSQL диагностика: DNS OK host=%s port=%s addresses=%s",
+            host, port, ",".join(resolved[:5]),
+        )
+
+        writer = None
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(host, port),
+                timeout=5,
+            )
+            del reader
+            logger.info("PostgreSQL диагностика: TCP OK host=%s port=%s", host, port)
+            return True, "tcp_ok"
+        except Exception as exc:
+            logger.error(
+                "PostgreSQL диагностика: TCP не подключился host=%s port=%s; error=%s",
+                host, port, type(exc).__name__,
+            )
+            return False, "tcp"
+        finally:
+            if writer is not None:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+    except Exception as exc:
+        logger.error("PostgreSQL диагностика: непредвиденная ошибка %s", type(exc).__name__)
+        return False, "diagnostic_error"
+
+
 async def _init_postgres_cache() -> bool:
     global _POSTGRES_POOL
     if not DATABASE_URL:
         logger.warning("DATABASE_URL не задан: PostgreSQL отключён, используется локальный JSON-кэш")
         _load_fleet_response_cache()
         return False
+    network_ok, network_stage = await _diagnose_postgres_network()
+    if not network_ok:
+        logger.error(
+            "PostgreSQL: соединение остановлено на сетевом этапе (%s); "
+            "проверь адрес/порт и сетевой доступ Bothost. Продолжаем с JSON-кэшем",
+            network_stage,
+        )
+        _load_fleet_response_cache()
+        return False
+
+    stage = "postgres_handshake"
     try:
+        logger.info("PostgreSQL: TCP доступен, проверяем SSL и авторизацию")
         _POSTGRES_POOL = await asyncpg.create_pool(
             dsn=DATABASE_URL,
             min_size=1,
             max_size=5,
             command_timeout=15,
-            timeout=10,
+            timeout=15,
         )
         async with _POSTGRES_POOL.acquire() as conn:
             await conn.execute(
@@ -584,8 +652,12 @@ async def _init_postgres_cache() -> bool:
         ADMIN_ORDERS_CACHE["data"] = None
         _load_fleet_response_cache()
         return True
-    except Exception:
-        logger.exception("PostgreSQL: не удалось подключиться или восстановить Fleet cache; продолжаем с JSON")
+    except Exception as exc:
+        logger.error(
+            "PostgreSQL: ошибка на этапе %s (%s); продолжаем с JSON-кэшем",
+            stage, type(exc).__name__,
+        )
+        logger.debug("PostgreSQL traceback", exc_info=True)
         if _POSTGRES_POOL is not None:
             await _POSTGRES_POOL.close()
             _POSTGRES_POOL = None
