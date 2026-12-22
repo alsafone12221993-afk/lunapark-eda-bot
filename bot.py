@@ -430,6 +430,7 @@ DRIVER_FINES_CACHE: dict[str, dict[str, Any]] = {}
 DRIVER_FINES_TTL_SEC = 300
 # Сырые транзакции для дохода и корректировок. Ключ — парк + профиль курьера.
 DRIVER_TRANSACTIONS_CACHE: dict[str, dict[str, Any]] = {}
+_TRANSACTION_LOCKS: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
 # Долговременный кэш успешных ответов Fleet API. Хранится в DATA_DIR,
 # поэтому переживает перезапуск процесса при подключённом постоянном volume.
@@ -4793,6 +4794,17 @@ async def _get_cached_driver_transactions(
     park: dict[str, str],
     driver_id: str,
 ) -> list[dict[str, Any]]:
+    cache_key = f"{park['park_id']}:{driver_id}"
+    async with _TRANSACTION_LOCKS[cache_key]:
+        return await _refresh_cached_driver_transactions(session, park, driver_id, cache_key)
+
+
+async def _refresh_cached_driver_transactions(
+    session: aiohttp.ClientSession,
+    park: dict[str, str],
+    driver_id: str,
+    cache_key: str,
+) -> list[dict[str, Any]]:
     """
     Первый запрос месяца загружает месяц целиком. Далее обновляется только скользящее
     окно последних 7 дней, а операции объединяются по ID и сохраняются на диск.
@@ -4802,7 +4814,6 @@ async def _get_cached_driver_transactions(
     month_start_local = now_local.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     month_key = month_start_local.strftime("%Y-%m")
     month_start = month_start_local.astimezone(timezone.utc)
-    cache_key = f"{park['park_id']}:{driver_id}"
     cached = DRIVER_TRANSACTIONS_CACHE.get(cache_key)
     if cached and cached.get("month") == month_key and isinstance(cached.get("items"), list):
         # Повторные запросы не перекачивают месяц: обновляют только последнюю неделю.
