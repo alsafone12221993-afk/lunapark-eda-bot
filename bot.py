@@ -4467,14 +4467,25 @@ async def _get_cached_park_orders_today(
         ):
             return [x for x in cached["items"] if isinstance(x, dict)]
 
+        has_current_day_cache = (
+            isinstance(cached, dict)
+            and cached.get("day") == day_key
+            and isinstance(cached.get("items"), list)
+        )
         existing = (
             [x for x in cached.get("items", []) if isinstance(x, dict)]
-            if isinstance(cached, dict) and cached.get("day") == day_key else []
+            if has_current_day_cache else []
         )
-        last_full_sync = float(cached.get("last_full_sync") or 0) if isinstance(cached, dict) else 0
-        full_sync_due = not existing or not last_full_sync or now_ts - last_full_sync >= 21600
-        # Между полными сверками запрашиваем только последние 30 минут с перекрытием.
-        dt_from = cutoff if full_sync_due else max(cutoff, now - timedelta(minutes=30))
+        last_full_sync = float(cached.get("last_full_sync") or 0) if has_current_day_cache else 0
+        last_updated_at = float(cached.get("updated_at") or 0) if has_current_day_cache else 0
+        full_sync_due = not has_current_day_cache or not last_full_sync or now_ts - last_full_sync >= 21600
+        # Обновляем с момента последней синхронизации минус 10 минут:
+        # после длительного простоя не потеряем заказы старше фиксированного окна.
+        incremental_from = (
+            datetime.fromtimestamp(max(0, last_updated_at - 600), tz=timezone.utc)
+            if last_updated_at else now - timedelta(minutes=30)
+        )
+        dt_from = cutoff if full_sync_due else max(cutoff, incremental_from)
         fresh = await _fetch_park_orders_window(
             session, park, dt_from, now, date_field="ended_at", completed_only=True
         )
