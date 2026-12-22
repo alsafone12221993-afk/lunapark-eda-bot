@@ -1007,8 +1007,8 @@ async def _build_ai_courier_context(chat_id: int | str) -> str:
         return "\n".join([
             "Статистика авторизованного пользователя (данные парка, не раскрывать другим):",
             f"Доход сегодня: {round(_safe_float(income.get('today')))} ₽",
-            f"Доход за 7 дней: {round(_safe_float(income.get('week')))} ₽",
-            f"Доход за 30 дней: {round(_safe_float(income.get('month')))} ₽",
+            f"Доход с начала недели: {round(_safe_float(income.get('week')))} ₽",
+            f"Доход с начала месяца: {round(_safe_float(income.get('month')))} ₽",
             period_line("day", "Заказы сегодня"),
             period_line("week", "Заказы за 7 дней"),
             period_line("month", "Заказы за 30 дней"),
@@ -4823,8 +4823,8 @@ def _build_income_text(inc: dict[str, Any]) -> str:
         "💰 Твой доход в парке",
         "",
         f"📅 Сегодня: {_fmt_rub(float(inc['today']))}",
-        f"🗓 За 7 дней: {_fmt_rub(week)}{cmp_txt}",
-        f"📆 За 30 дней: {_fmt_rub(float(inc['month']))}",
+        f"🗓 С начала недели: {_fmt_rub(week)}",
+        f"📆 С начала месяца: {_fmt_rub(float(inc['month']))}",
     ]
     best = inc.get("best_weekday")
     if best is not None:
