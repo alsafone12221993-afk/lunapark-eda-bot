@@ -2819,7 +2819,7 @@ async def build_km_diagnostics_text(phone: str = "") -> str:
                 tried += 1
                 try:
                     data = await _post_fleet_with_retry(
-                        session, park, "/v1/parks/orders/list",
+                        session, park, "/v2/parks/orders/list",
                         {"query": {"park": {"id": park["park_id"], "driver_profile": {"id": did},
                                             "order": {"booked_at": {
                                                 "from": (now - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -3478,7 +3478,7 @@ async def get_live_park_activity_stats() -> dict[str, int]:
                     odata = await _post_fleet_with_retry(
                         session,
                         park,
-                        "/v1/parks/orders/list",
+                        "/v2/parks/orders/list",
                         {
                             "query": {
                                 "park": {
@@ -4238,7 +4238,7 @@ async def _fetch_park_orders_window(
         }
         if cursor:
             payload["cursor"] = cursor
-        data = await _post_fleet_with_retry(session, park, "/v1/parks/orders/list", payload)
+        data = await _post_fleet_with_retry(session, park, "/v2/parks/orders/list", payload)
         batch = data.get("orders") or []
         if not isinstance(batch, list):
             raise RuntimeError("Fleet API вернул некорректный список заказов")
