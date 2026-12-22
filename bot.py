@@ -511,9 +511,35 @@ FLEET_TRANSACTIONS_SEMAPHORE = asyncio.Semaphore(FLEET_TRANSACTIONS_CONCURRENCY)
 FLEET_TRACK_SEMAPHORE = asyncio.Semaphore(FLEET_TRACK_CONCURRENCY)
 FLEET_MISC_SEMAPHORE = asyncio.Semaphore(FLEET_MISC_CONCURRENCY)
 FLEET_REQUEST_METRICS: dict[str, dict[str, int]] = defaultdict(
-    lambda: {"active": 0, "peak": 0, "requests": 0, "timeouts": 0, "retry_success": 0}
+    lambda: {
+        "active": 0, "peak": 0, "requests": 0, "timeouts": 0,
+        "retry_success": 0, "http_5xx": 0, "semaphore_wait_ms": 0,
+        "request_time_ms": 0,
+    }
 )
 FLEET_METRICS_LOCK = asyncio.Lock()
+
+async def fleet_metrics_worker() -> None:
+    """Периодически выводит агрегированную статистику Fleet API без пользовательских данных."""
+    while True:
+        try:
+            await asyncio.sleep(300)
+            async with FLEET_METRICS_LOCK:
+                snapshot = {name: dict(values) for name, values in FLEET_REQUEST_METRICS.items()}
+            for group, metric in snapshot.items():
+                requests = metric.get("requests", 0)
+                avg_wait = metric.get("semaphore_wait_ms", 0) / requests if requests else 0
+                avg_request = metric.get("request_time_ms", 0) / requests if requests else 0
+                logger.info(
+                    "Fleet API metrics: group=%s requests=%s timeouts=%s http_5xx=%s retry_success=%s peak=%s active=%s avg_semaphore_wait_ms=%.1f avg_request_ms=%.1f",
+                    group, requests, metric.get("timeouts", 0), metric.get("http_5xx", 0),
+                    metric.get("retry_success", 0), metric.get("peak", 0),
+                    metric.get("active", 0), avg_wait, avg_request,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Fleet API metrics worker error")
 
 def _fleet_request_group(path: str) -> str:
     if path == "/v1/parks/orders/track":
@@ -3003,11 +3029,15 @@ async def _post_fleet_with_retry(
             }
             request_payload = None
         try:
+            semaphore_wait_started = time.monotonic()
             async with semaphore:
+                semaphore_wait_ms = int((time.monotonic() - semaphore_wait_started) * 1000)
+                request_started = time.monotonic()
                 async with FLEET_METRICS_LOCK:
                     metric = FLEET_REQUEST_METRICS[group]
                     metric["active"] += 1
                     metric["requests"] += 1
+                    metric["semaphore_wait_ms"] += semaphore_wait_ms
                     metric["peak"] = max(metric["peak"], metric["active"])
                     active_now = metric["active"]
                     peak_now = metric["peak"]
@@ -3020,9 +3050,13 @@ async def _post_fleet_with_retry(
                         timeout=aiohttp.ClientTimeout(total=request_timeout_sec),
                     ) as resp:
                         response_text = await resp.text()
+                        request_elapsed_ms = int((time.monotonic() - request_started) * 1000)
+                        async with FLEET_METRICS_LOCK:
+                            FLEET_REQUEST_METRICS[group]["request_time_ms"] += request_elapsed_ms
                         logger.info(
-                            "Fleet API response: group=%s active=%s peak=%s endpoint=%s status=%s attempt=%s/%s body_preview=%r",
-                            group, active_now, peak_now, path, resp.status, attempt + 1, max_attempts, response_text[:350],
+                            "Fleet API response: group=%s active=%s peak=%s endpoint=%s status=%s attempt=%s/%s semaphore_wait_ms=%s request_ms=%s body_preview=%r",
+                            group, active_now, peak_now, path, resp.status, attempt + 1,
+                            max_attempts, semaphore_wait_ms, request_elapsed_ms, response_text[:350],
                         )
                         if resp.status == 429:
                             retry_after_hdr = resp.headers.get("Retry-After")
@@ -3046,6 +3080,19 @@ async def _post_fleet_with_retry(
                                 path, bool(park.get("park_id")), bool(park.get("client_id")), bool(park.get("api_key")),
                             )
                             raise RuntimeError(f"Fleet API HTTP 403 on {path}: access denied; response={response_text[:350]!r}")
+                        if 500 <= resp.status <= 599:
+                            last_err = f"HTTP {resp.status}"
+                            had_retryable_failure = True
+                            async with FLEET_METRICS_LOCK:
+                                FLEET_REQUEST_METRICS[group]["http_5xx"] += 1
+                            logger.warning(
+                                "Fleet API server error: group=%s endpoint=%s status=%s attempt=%s/%s",
+                                group, path, resp.status, attempt + 1, max_attempts,
+                            )
+                            if attempt + 1 < max_attempts:
+                                await asyncio.sleep(min(2 ** attempt, 8) + random.uniform(0, 0.5))
+                                continue
+                            break
                         if resp.status != 200:
                             raise RuntimeError(f"Fleet API HTTP {resp.status} on {path}: {response_text[:350]!r}")
                         try:
@@ -3071,7 +3118,7 @@ async def _post_fleet_with_retry(
                 group, path, attempt + 1, max_attempts, type(exc).__name__, exc,
             )
             if attempt + 1 < max_attempts:
-                await asyncio.sleep(min(2 ** attempt, 8))
+                await asyncio.sleep(min(2 ** attempt, 8) + random.uniform(0, 0.5))
                 continue
             raise RuntimeError(f"Fleet API transport failure on {path}: {type(exc).__name__}: {exc!r}") from exc
     raise RuntimeError(last_err or "Fleet API request failed")
@@ -7438,6 +7485,7 @@ async def on_startup(app: web.Application) -> None:
     app["delayed_worker"] = asyncio.create_task(delayed_notifications_worker())
     app["ephemeral_worker"] = asyncio.create_task(ephemeral_cleaner_worker())
     app["demand_worker"] = asyncio.create_task(demand_monitor_worker())
+    app["fleet_metrics_worker"] = asyncio.create_task(fleet_metrics_worker())
     if WAZZUP_ENABLED:
         if not WAZZUP_API_KEY or not WAZZUP_CHANNEL_ID:
             raise RuntimeError("WAZZUP_ENABLED=1, но не заданы WAZZUP_API_KEY и/или WAZZUP_CHANNEL_ID")
@@ -7477,7 +7525,7 @@ async def on_startup(app: web.Application) -> None:
 
 
 async def on_cleanup(app: web.Application) -> None:
-    for task_key in ("polling_task", "delayed_worker", "ephemeral_worker", "demand_worker", "wazzup_webhook_task"):
+    for task_key in ("polling_task", "delayed_worker", "ephemeral_worker", "demand_worker", "fleet_metrics_worker", "wazzup_webhook_task"):
         task = app.get(task_key)
         if task:
             task.cancel()
