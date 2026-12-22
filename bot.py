@@ -5131,6 +5131,7 @@ def _build_income_text(inc: dict[str, Any]) -> str:
 
 
 async def show_courier_income(chat_id: int | str, driver: dict[str, Any]) -> None:
+    await send_ephemeral_text(chat_id, "⏳ Секунду, собираю твой доход…", ttl_sec=20)
     park = get_park_by_id(driver["park_id"])
     try:
         async with aiohttp.ClientSession() as session:
@@ -5147,12 +5148,13 @@ async def show_courier_income(chat_id: int | str, driver: dict[str, Any]) -> Non
 
 
 async def show_courier_statistics(chat_id: int | str, driver: dict[str, Any]) -> None:
+    await send_ephemeral_text(chat_id, "📊 Подтягиваю статистику заказов…", ttl_sec=20)
     park = get_park_by_id(driver["park_id"])
     goal_start = get_goal_start_dt(chat_id)
     try:
         async with aiohttp.ClientSession() as session:
             stats = await _get_driver_orders_stats(
-                session, park, driver["id"], goal_start_dt=goal_start, force_refresh=True
+                session, park, driver["id"], goal_start_dt=goal_start, force_refresh=False
             )
     except Exception:
         stats = {
@@ -5232,6 +5234,41 @@ def _format_period_block(title: str, p: dict[str, Any], icon: str, word: str) ->
     )
 
 
+_COURIER_WARMUP_TASKS: dict[str, asyncio.Task] = {}
+
+
+def schedule_courier_data_warmup(driver: dict[str, Any]) -> None:
+    """Прогревает кэш дохода, статистики и корректировок после авторизации."""
+    key = f"{driver.get('park_id')}:{driver.get('id')}"
+    current = _COURIER_WARMUP_TASKS.get(key)
+    if current and not current.done():
+        return
+
+    async def _warm() -> None:
+        park = get_park_by_id(driver["park_id"])
+        try:
+            async with aiohttp.ClientSession() as session:
+                results = await asyncio.gather(
+                    _get_driver_income(session, park, driver["id"], force_refresh=False),
+                    _get_driver_orders_stats(
+                        session, park, driver["id"],
+                        goal_start_dt=get_goal_start_dt(0), force_refresh=False
+                    ),
+                    _get_driver_adjustments_list(session, park, driver["id"], force_refresh=False),
+                    return_exceptions=True,
+                )
+                for label, result in zip(("доход", "статистика", "корректировки"), results):
+                    if isinstance(result, Exception):
+                        logger.warning("Прогрев %s не удался для driver=%s: %s", label, driver.get("id"), result)
+                logger.info("Прогрев данных курьера завершён: driver=%s", driver.get("id"))
+        except Exception:
+            logger.exception("Ошибка прогрева данных курьера driver=%s", driver.get("id"))
+        finally:
+            _COURIER_WARMUP_TASKS.pop(key, None)
+
+    _COURIER_WARMUP_TASKS[key] = asyncio.create_task(_warm())
+
+
 async def get_saved_profile_or_redirect(chat_id: int | str) -> dict[str, Any] | None:
     rec = get_user_record(chat_id)
     phone = str(rec.get("phone") or "").strip()
@@ -5278,8 +5315,11 @@ async def get_saved_profile_or_redirect(chat_id: int | str) -> dict[str, Any] | 
     if preferred_park_id:
         for p in profiles:
             if p["park_id"] == preferred_park_id:
+                schedule_courier_data_warmup(p)
                 return p
-    return profiles[0]
+    selected = profiles[0]
+    schedule_courier_data_warmup(selected)
+    return selected
 
 
 async def lookup_and_route_phone(
@@ -6353,6 +6393,7 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
         driver = await get_saved_profile_or_redirect(chat_id)
         if not driver:
             return
+        await send_ephemeral_text(chat_id, "🧾 Проверяю корректировки и списания…", ttl_sec=20)
         show_bonus = await should_show_bonus_button(chat_id, driver)
         park = get_park_by_id(driver["park_id"])
         try:
