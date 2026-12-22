@@ -697,6 +697,7 @@ def kb_admin_menu(is_superadmin: bool = False) -> dict[str, Any]:
         ["📊 Сводка за период", "📦 Заказы"],
         ["🗓 Период", "📣 Массовая рассылка"],
         ["🔥 Проверить спрос"],
+        ["🩺 Состояние API"],
         ["👥 Пользователи бота"],
     ]
     if is_superadmin:
@@ -4645,6 +4646,104 @@ async def build_orders_per_hour_spb_msk_text() -> str:
     return await build_orders_admin_text()
 
 
+async def check_fleet_api_status() -> str:
+    """Проверяет доступность основных методов Fleet API без изменения данных."""
+    now = datetime.now(timezone.utc)
+    dt_from = now - timedelta(hours=1)
+    report = [
+        "🩺 СОСТОЯНИЕ YANDEX FLEET API",
+        f"Проверка: {datetime.now(MSK_TZ).strftime('%d.%m.%Y %H:%M:%S')} МСК",
+        "",
+    ]
+
+    if not PARKS_CONFIG:
+        return "\n".join(report + ["❌ Парки не настроены."])
+
+    async with aiohttp.ClientSession() as session:
+        for park in PARKS_CONFIG:
+            report.append(f"🏢 {park.get('name', 'Парк')}")
+            missing = [
+                name for name, value in (
+                    ("Park ID", park.get("park_id")),
+                    ("Client ID", park.get("client_id")),
+                    ("API key", park.get("api_key")),
+                ) if not value
+            ]
+            if missing:
+                report.append("❌ Не заполнены настройки: " + ", ".join(missing))
+                report.append("")
+                continue
+
+            checks = [
+                (
+                    "Заказы",
+                    "/v2/parks/orders/list",
+                    {
+                        "query": {"park": {"id": park["park_id"], "order": {
+                            "ended_at": {
+                                "from": dt_from.isoformat(timespec="seconds").replace("+00:00", "Z"),
+                                "to": now.isoformat(timespec="seconds").replace("+00:00", "Z"),
+                            },
+                            "statuses": ["complete"],
+                        }}},
+                        "limit": 1,
+                    },
+                    FLEET_ORDERS_SEMAPHORE,
+                ),
+                (
+                    "Транзакции",
+                    "/v2/parks/transactions/list",
+                    {
+                        "query": {"park": {"id": park["park_id"], "transaction": {
+                            "event_at": {
+                                "from": dt_from.isoformat(timespec="seconds"),
+                                "to": now.isoformat(timespec="seconds"),
+                            }
+                        }}},
+                        "limit": 1,
+                    },
+                    FLEET_TRANSACTIONS_SEMAPHORE,
+                ),
+            ]
+
+            for label, path, payload, semaphore in checks:
+                started = time.monotonic()
+                try:
+                    http_session = await _get_fleet_http_session(session)
+                    async with semaphore:
+                        async with http_session.post(
+                            f"{FLEET_API_URL}{path}",
+                            headers=_yandex_headers(park),
+                            json=payload,
+                            timeout=aiohttp.ClientTimeout(total=12, connect=5, sock_read=10),
+                        ) as response:
+                            elapsed_ms = int((time.monotonic() - started) * 1000)
+                            if response.status == 200:
+                                report.append(f"✅ {label}: доступен · {elapsed_ms} мс")
+                            elif response.status == 429:
+                                report.append(f"🟠 {label}: ограничение частоты (HTTP 429) · {elapsed_ms} мс")
+                            elif response.status in (401, 403):
+                                report.append(f"🔴 {label}: ошибка авторизации (HTTP {response.status})")
+                            else:
+                                report.append(f"🔴 {label}: HTTP {response.status} · {elapsed_ms} мс")
+                            # Read body to release the pooled connection; do not expose API response data.
+                            await response.read()
+                except asyncio.TimeoutError:
+                    elapsed_ms = int((time.monotonic() - started) * 1000)
+                    report.append(f"🔴 {label}: таймаут · {elapsed_ms} мс")
+                except aiohttp.ClientError as exc:
+                    elapsed_ms = int((time.monotonic() - started) * 1000)
+                    report.append(f"🔴 {label}: ошибка соединения ({type(exc).__name__}) · {elapsed_ms} мс")
+                except Exception as exc:
+                    elapsed_ms = int((time.monotonic() - started) * 1000)
+                    logger.exception("Fleet API diagnostic failed: park=%s endpoint=%s", park.get("name"), path)
+                    report.append(f"🔴 {label}: ошибка проверки ({type(exc).__name__}) · {elapsed_ms} мс")
+            report.append("")
+
+    report.append("Проверка выполняет короткие запросы без выгрузки полного списка данных.")
+    return "\n".join(report)[:3900]
+
+
 def _normalize_city_key(city_raw: str) -> str:
     low = (city_raw or "").strip().lower()
     if not low or low == "—":
@@ -6079,7 +6178,7 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
         and not (is_adm and (current_admin_step.startswith("admin_") or early_norm_cmd in {
             "админка", "сводка за период", "заказы", "заказы в час", "заказыв час", "период",
             "массовая рассылка", "рассылка", "пользователи бота", "аналитика пользователей", "пользователи",
-            "проверить спрос", "спрос", "нажали подключиться", "нажали уже курьер", "активные 24 часа",
+            "проверить спрос", "спрос", "состояние api", "проверка api", "нажали подключиться", "нажали уже курьер", "активные 24 часа",
             "все пользователи", "нажали статистику", "нажали доход", "нажали корректировки", "нажали бонус", "нажали обучение", "нажали чат", "нажали помощь", "нажали термокороб",
             "неактивные 7+ дней", "неактивные 30+ дней", "получили рассылку", "заблокировали бота", "последние действия",
             "история рассылок", "в админку", "назад в админку",
@@ -6284,6 +6383,17 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
             "Напиши текст массовой рассылки — он уйдёт всем пользователям бота:",
             reply_markup=kb_step_with_help(),
         )
+        return
+
+    if is_adm and norm_cmd in ("состояние api", "проверка api"):
+        await send_ephemeral_text(
+            chat_id,
+            "⏳ Проверяю доступность основных методов Яндекс Fleet API…",
+            reply_markup=kb_admin_menu(is_super),
+            ttl_sec=20,
+        )
+        report = await check_fleet_api_status()
+        await tg_send_text(chat_id, report, reply_markup=kb_admin_menu(is_super))
         return
 
     if is_adm and norm_cmd in ("заказы", "заказы в час", "заказыв час"):
