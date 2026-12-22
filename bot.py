@@ -473,7 +473,6 @@ def _save_fleet_response_cache() -> None:
         logger.exception("Не удалось сохранить Fleet response cache")
 
 
-_load_fleet_response_cache()
 
 # Ограничиваем параллельные запросы к Fleet API при массовом использовании.
 FLEET_REQUEST_CONCURRENCY = max(1, min(8, int(os.getenv("FLEET_REQUEST_CONCURRENCY", "4"))))
@@ -773,6 +772,9 @@ def _write_json(path: str, data: Any) -> None:
     with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
     os.replace(tmp_path, path)
+
+
+_load_fleet_response_cache()
 
 
 def normalize_phone(raw_phone: str) -> str:
