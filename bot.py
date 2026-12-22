@@ -4304,7 +4304,7 @@ async def build_orders_admin_text(force_refresh: bool = False) -> str:
 
 async def _build_orders_admin_text_impl(force_refresh: bool = False) -> str:
     """Выполненные заказы за текущий день по курьерам и сумме цен."""
-    now_mono = time.monotonic()
+    now_mono = time.time()
     cached = ADMIN_ORDERS_CACHE.get("data")
     if not force_refresh and cached and now_mono - float(ADMIN_ORDERS_CACHE.get("ts") or 0) < 300:
         data = cached
