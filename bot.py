@@ -430,7 +430,9 @@ DRIVER_FINES_CACHE: dict[str, dict[str, Any]] = {}
 DRIVER_FINES_TTL_SEC = 300
 # Сырые транзакции для дохода и корректировок. Ключ — парк + профиль курьера.
 DRIVER_TRANSACTIONS_CACHE: dict[str, dict[str, Any]] = {}
+PARK_TRANSACTIONS_CACHE: dict[str, dict[str, Any]] = {}
 TRANSACTION_CACHE_TTL_SEC = 300
+_PARK_TRANSACTION_LOCKS: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 _TRANSACTION_LOCKS: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
 # Долговременный кэш успешных ответов Fleet API. Хранится в DATA_DIR,
@@ -450,6 +452,16 @@ def _load_fleet_response_cache() -> None:
     adjustments = raw.get("adjustments", {})
     orders = raw.get("orders", {})
     transactions = raw.get("transactions", {})
+    park_transactions = raw.get("park_transactions", {})
+    if isinstance(park_transactions, dict):
+        for key, item in park_transactions.items():
+            if isinstance(item, dict) and isinstance(item.get("items"), list):
+                PARK_TRANSACTIONS_CACHE[str(key)] = {
+                    "month": str(item.get("month") or ""),
+                    "updated_at": float(item.get("updated_at") or 0),
+                    "stale": bool(item.get("stale", False)),
+                    "items": [x for x in item["items"] if isinstance(x, dict)],
+                }
     if isinstance(transactions, dict):
         for key, item in transactions.items():
             if isinstance(item, dict) and isinstance(item.get("items"), list):
@@ -482,6 +494,7 @@ def _save_fleet_response_cache() -> None:
             "adjustments": DRIVER_FINES_CACHE,
             "orders": ADMIN_ORDERS_CACHE,
             "transactions": DRIVER_TRANSACTIONS_CACHE,
+            "park_transactions": PARK_TRANSACTIONS_CACHE,
         })
     except Exception:
         logger.exception("Не удалось сохранить Fleet response cache")
@@ -4833,93 +4846,155 @@ def _transaction_cache_item_key(tx: dict[str, Any]) -> str:
     return "hash:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-async def _get_cached_driver_transactions(
+async def _fetch_park_transactions(
     session: aiohttp.ClientSession,
     park: dict[str, str],
-    driver_id: str,
+    dt_from: datetime,
+    dt_to: datetime,
 ) -> list[dict[str, Any]]:
-    cache_key = f"{park['park_id']}:{driver_id}"
-    async with _TRANSACTION_LOCKS[cache_key]:
-        cached = DRIVER_TRANSACTIONS_CACHE.get(cache_key)
-        current_month = datetime.now(MSK_TZ).strftime("%Y-%m")
+    """Загружает транзакции всего парка одним потоком с пагинацией."""
+    base_payload: dict[str, Any] = {
+        "query": {
+            "park": {
+                "id": park["park_id"],
+                "transaction": {
+                    "event_at": {
+                        "from": dt_from.isoformat(timespec="seconds"),
+                        "to": dt_to.isoformat(timespec="seconds"),
+                    }
+                },
+            }
+        },
+        "limit": 1000,
+    }
+    result: list[dict[str, Any]] = []
+    cursor: Any = None
+    max_pages = 200
+    for page in range(max_pages):
+        payload = dict(base_payload)
+        if cursor:
+            payload["cursor"] = cursor
+        data = await _post_fleet_with_retry(
+            session,
+            park,
+            "/v2/parks/transactions/list",
+            payload,
+            max_attempts=4,
+            request_timeout_sec=60,
+        )
+        raw_tx = data.get("transactions") or []
+        if not isinstance(raw_tx, list):
+            raise RuntimeError("Fleet API вернул некорректный список транзакций парка")
+        batch = [x for x in raw_tx if isinstance(x, dict)]
+        result.extend(batch)
+        next_cursor = str(data.get("cursor") or "").strip()
+        if not next_cursor:
+            return result
+        if next_cursor == cursor or not batch:
+            raise RuntimeError(f"Fleet transactions park pagination cursor не изменился: page={page + 1}")
+        cursor = next_cursor
+    raise RuntimeError(f"Fleet transactions park pagination превысила лимит {max_pages} страниц")
+
+
+async def _get_cached_park_transactions(
+    session: aiohttp.ClientSession,
+    park: dict[str, str],
+) -> list[dict[str, Any]]:
+    park_id = str(park["park_id"])
+    async with _PARK_TRANSACTION_LOCKS[park_id]:
+        now_local = datetime.now(MSK_TZ)
+        month_key = now_local.strftime("%Y-%m")
+        cached = PARK_TRANSACTIONS_CACHE.get(park_id)
         if (
             isinstance(cached, dict)
-            and cached.get("month") == current_month
+            and cached.get("month") == month_key
             and not cached.get("stale")
             and isinstance(cached.get("items"), list)
             and time.time() - float(cached.get("updated_at") or 0) < TRANSACTION_CACHE_TTL_SEC
         ):
             return [x for x in cached["items"] if isinstance(x, dict)]
+
+        now = now_local.astimezone(timezone.utc)
+        month_start = now_local.replace(day=1, hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+        if isinstance(cached, dict) and cached.get("month") == month_key and isinstance(cached.get("items"), list):
+            # Первый раз загружаем месяц, далее догружаем скользящие 7 дней.
+            dt_from = max(month_start, now - timedelta(days=7))
+            existing = [x for x in cached["items"] if isinstance(x, dict)]
+        else:
+            dt_from = month_start
+            existing = []
+
         try:
-            return await _refresh_cached_driver_transactions(session, park, driver_id, cache_key)
+            fresh = await _fetch_park_transactions(session, park, dt_from, now)
+            merged: dict[str, dict[str, Any]] = {}
+            for tx in existing + fresh:
+                tx_dt = _parse_tx_dt(tx)
+                if tx_dt is not None and tx_dt.astimezone(MSK_TZ) < now_local.replace(
+                    day=1, hour=0, minute=0, second=0, microsecond=0
+                ):
+                    continue
+                merged[_transaction_cache_item_key(tx)] = tx
+            items = list(merged.values())
+            PARK_TRANSACTIONS_CACHE[park_id] = {
+                "month": month_key,
+                "updated_at": time.time(),
+                "stale": False,
+                "items": items,
+            }
+            _save_fleet_response_cache()
+            logger.info(
+                "Fleet park transactions cache: park=%s, месяц=%s, обновлено=%s, всего=%s",
+                park_id, month_key, len(fresh), len(items),
+            )
+            return items
         except Exception:
-            cached = DRIVER_TRANSACTIONS_CACHE.get(cache_key)
-            current_month = datetime.now(MSK_TZ).strftime("%Y-%m")
-            cached_items = cached.get("items") if isinstance(cached, dict) else None
-            if (
-                isinstance(cached, dict)
-                and cached.get("month") == current_month
-                and isinstance(cached_items, list)
-                and cached_items
-            ):
+            if isinstance(cached, dict) and cached.get("month") == month_key and isinstance(cached.get("items"), list) and cached["items"]:
                 cached["stale"] = True
                 logger.warning(
-                    "Fleet transactions: API недоступен, используем сохранённые операции "
-                    "driver=%s count=%s updated_at=%s",
-                    driver_id, len(cached_items), cached.get("updated_at"),
+                    "Fleet park transactions: API недоступен, используем сохранённые операции park=%s count=%s",
+                    park_id, len(cached["items"]),
                 )
-                return [x for x in cached_items if isinstance(x, dict)]
+                return [x for x in cached["items"] if isinstance(x, dict)]
             raise
 
 
-async def _refresh_cached_driver_transactions(
+async def _get_cached_driver_transactions(
     session: aiohttp.ClientSession,
     park: dict[str, str],
     driver_id: str,
-    cache_key: str,
 ) -> list[dict[str, Any]]:
-    """
-    Первый запрос месяца загружает месяц целиком. Далее обновляется только скользящее
-    окно последних 7 дней, а операции объединяются по ID и сохраняются на диск.
-    """
-    now_local = datetime.now(MSK_TZ)
-    now = now_local.astimezone(timezone.utc)
-    month_start_local = now_local.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    month_key = month_start_local.strftime("%Y-%m")
-    month_start = month_start_local.astimezone(timezone.utc)
-    cached = DRIVER_TRANSACTIONS_CACHE.get(cache_key)
-    if cached and cached.get("month") == month_key and isinstance(cached.get("items"), list):
-        # Повторные запросы не перекачивают месяц: обновляют только последнюю неделю.
-        dt_from = max(month_start, now - timedelta(days=7))
-        existing = [x for x in cached["items"] if isinstance(x, dict)]
-    else:
-        dt_from = month_start
-        existing = []
-
-    fresh = await _fetch_driver_transactions(session, park, driver_id, dt_from, now)
-    merged: dict[str, dict[str, Any]] = {}
-    for tx in existing + fresh:
-        tx_dt = _parse_tx_dt(tx)
-        if tx_dt is not None and tx_dt.astimezone(MSK_TZ) < month_start_local:
-            continue
-        merged[_transaction_cache_item_key(tx)] = tx
-
-    items = list(merged.values())
-    # Защита от неконтролируемого роста повреждённого/аномального ответа API.
-    if len(items) > 20000:
-        items = items[-20000:]
-    DRIVER_TRANSACTIONS_CACHE[cache_key] = {
-        "month": month_key,
-        "updated_at": time.time(),
-        "stale": False,
-        "items": items,
-    }
-    _save_fleet_response_cache()
-    logger.info(
-        "Fleet transactions cache: driver=%s, месяц=%s, обновлено=%s, всего=%s",
-        driver_id, month_key, len(fresh), len(items),
-    )
-    return items
+    """Возвращает операции курьера из общего кэша транзакций парка."""
+    park_id = str(park["park_id"])
+    cache_key = f"{park_id}:{driver_id}"
+    try:
+        park_transactions = await _get_cached_park_transactions(session, park)
+        result = [
+            tx for tx in park_transactions
+            if str(tx.get("driver_profile_id") or "").strip() == str(driver_id)
+        ]
+        cached = DRIVER_TRANSACTIONS_CACHE.get(cache_key)
+        if cached is not None:
+            cached.update({
+                "month": datetime.now(MSK_TZ).strftime("%Y-%m"),
+                "updated_at": time.time(),
+                "stale": bool((PARK_TRANSACTIONS_CACHE.get(park_id) or {}).get("stale", False)),
+                "items": result,
+            })
+        return result
+    except Exception:
+        # Совместимость с ранее накопленным персональным кэшем: он остаётся резервом,
+        # но новые успешные загрузки выполняются только общим endpoint парка.
+        cached = DRIVER_TRANSACTIONS_CACHE.get(cache_key)
+        current_month = datetime.now(MSK_TZ).strftime("%Y-%m")
+        cached_items = cached.get("items") if isinstance(cached, dict) else None
+        if isinstance(cached, dict) and cached.get("month") == current_month and isinstance(cached_items, list) and cached_items:
+            cached["stale"] = True
+            logger.warning(
+                "Fleet transactions: используем персональный резервный кэш driver=%s count=%s",
+                driver_id, len(cached_items),
+            )
+            return [x for x in cached_items if isinstance(x, dict)]
+        raise
 
 
 
