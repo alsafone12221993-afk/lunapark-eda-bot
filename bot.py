@@ -703,6 +703,7 @@ def kb_courier_cabinet(show_bonus: bool = True) -> dict[str, Any]:
             ["💬 Чат курьеров", "🎒 Термокороб"],
             ["🤖 ИИ-помощник", "❓ Помощь"],
             ["📚 Как работать курьеру"],
+            ["🏆 Итоги 2026 в Лунапарк Еде"],
             ["⬅️ В начало"],
         ]
     else:
@@ -5130,6 +5131,87 @@ def _build_income_text(inc: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+async def _get_courier_supply_hours(
+    session: aiohttp.ClientSession,
+    park: dict[str, str],
+    driver_id: str,
+    period_from: datetime,
+    period_to: datetime,
+) -> int:
+    params = {
+        "contractor_profile_id": driver_id,
+        "period_from": period_from.isoformat(timespec="seconds"),
+        "period_to": period_to.isoformat(timespec="seconds"),
+    }
+    url = f"{FLEET_API_URL}/v2/parks/contractors/supply-hours"
+    async with FLEET_REQUEST_SEMAPHORE:
+        async with session.get(
+            url,
+            params=params,
+            headers=_yandex_headers(park),
+            timeout=aiohttp.ClientTimeout(total=45),
+        ) as resp:
+            body = await resp.text()
+            if resp.status != 200:
+                raise RuntimeError(f"supply-hours HTTP {resp.status}: {body[:300]}")
+            data = json.loads(body)
+            return max(0, int(data.get("supply_duration_seconds") or 0))
+
+
+async def show_courier_2026_summary(chat_id: int | str, driver: dict[str, Any]) -> None:
+    await send_ephemeral_text(chat_id, "🏆 Собираю твои итоги 2026 года…", ttl_sec=30)
+    park = get_park_by_id(driver["park_id"])
+    year_from = datetime(2026, 1, 1, tzinfo=MSK_TZ)
+    year_to = datetime(2027, 1, 1, tzinfo=MSK_TZ)
+    now = datetime.now(MSK_TZ)
+    year_to = min(year_to, now)
+    try:
+        async with aiohttp.ClientSession() as session:
+            transactions = await _fetch_park_transactions(
+                session, park, year_from.astimezone(timezone.utc), year_to.astimezone(timezone.utc)
+            )
+            driver_txs = [
+                tx for tx in transactions
+                if str(tx.get("driver_profile_id") or "").strip() == str(driver["id"])
+            ]
+            total_income = 0.0
+            tx_count = 0
+            for tx in driver_txs:
+                amount = _safe_float(tx.get("amount") if tx.get("amount") is not None else tx.get("value"))
+                category = str(tx.get("category_name") or tx.get("category_id") or "")
+                desc = str(tx.get("description") or tx.get("comment") or tx.get("reason") or "")
+                dt = _parse_tx_dt(tx)
+                if dt is None or dt.astimezone(MSK_TZ) < year_from or dt.astimezone(MSK_TZ) >= year_to:
+                    continue
+                if amount and not _income_skip(category, desc, amount):
+                    total_income += amount
+                    tx_count += 1
+            seconds = await _get_courier_supply_hours(
+                session, park, str(driver["id"]),
+                year_from, year_to,
+            )
+    except Exception as exc:
+        logger.exception("Не удалось собрать итоги 2026 для driver=%s", driver.get("id"))
+        await tg_send_text(
+            chat_id,
+            "Не получилось собрать итоги 2026. Попробуй немного позже — данные Яндекса пока недоступны.",
+            reply_markup=kb_courier_cabinet(),
+        )
+        return
+
+    hours = seconds // 3600
+    minutes = (seconds % 3600) // 60
+    days = seconds // 86400
+    text = (
+        "🏆 ТВОИ ИТОГИ 2026 В ЛУНАПАРК ЕДЕ\n\n"
+        f"💰 Доход за год: {_fmt_rub(total_income)}\n"
+        f"⏱ Время на линии: {days} дн. {hours % 24} ч. {minutes} мин.\n"
+        f"🧾 Финансовых операций: {tx_count}\n\n"
+        "Спасибо, что был с нами в этом году! Пусть следующий будет ещё продуктивнее 💚"
+    )
+    await tg_send_text(chat_id, text, reply_markup=kb_courier_cabinet())
+
+
 async def show_courier_income(chat_id: int | str, driver: dict[str, Any]) -> None:
     await send_ephemeral_text(chat_id, "⏳ Секунду, собираю твой доход…", ttl_sec=20)
     park = get_park_by_id(driver["park_id"])
@@ -6335,6 +6417,12 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
         driver = await get_saved_profile_or_redirect(chat_id)
         if driver:
             await show_courier_welcome(chat_id, driver)
+        return
+
+    if norm_cmd in ("итоги 2026 в лунапарк еде", "итоги 2026", "мои итоги 2026"):
+        driver = await get_saved_profile_or_redirect(chat_id)
+        if driver:
+            await show_courier_2026_summary(chat_id, driver)
         return
 
     if norm_cmd in ("моя статистика", "статистика"):
