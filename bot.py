@@ -4972,14 +4972,12 @@ async def _get_cached_driver_transactions(
             tx for tx in park_transactions
             if str(tx.get("driver_profile_id") or "").strip() == str(driver_id)
         ]
-        cached = DRIVER_TRANSACTIONS_CACHE.get(cache_key)
-        if cached is not None:
-            cached.update({
-                "month": datetime.now(MSK_TZ).strftime("%Y-%m"),
-                "updated_at": time.time(),
-                "stale": bool((PARK_TRANSACTIONS_CACHE.get(park_id) or {}).get("stale", False)),
-                "items": result,
-            })
+        DRIVER_TRANSACTIONS_CACHE[cache_key] = {
+            "month": datetime.now(MSK_TZ).strftime("%Y-%m"),
+            "updated_at": time.time(),
+            "stale": bool((PARK_TRANSACTIONS_CACHE.get(park_id) or {}).get("stale", False)),
+            "items": result,
+        }
         return result
     except Exception:
         # Совместимость с ранее накопленным персональным кэшем: он остаётся резервом,
