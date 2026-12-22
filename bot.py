@@ -4843,8 +4843,14 @@ async def _get_cached_driver_transactions(
             return await _refresh_cached_driver_transactions(session, park, driver_id, cache_key)
         except Exception:
             cached = DRIVER_TRANSACTIONS_CACHE.get(cache_key)
+            current_month = datetime.now(MSK_TZ).strftime("%Y-%m")
             cached_items = cached.get("items") if isinstance(cached, dict) else None
-            if isinstance(cached_items, list) and cached_items:
+            if (
+                isinstance(cached, dict)
+                and cached.get("month") == current_month
+                and isinstance(cached_items, list)
+                and cached_items
+            ):
                 cached["stale"] = True
                 logger.warning(
                     "Fleet transactions: API недоступен, используем сохранённые операции "
@@ -4923,7 +4929,9 @@ async def _get_driver_income(
         except Exception:
             if cached and isinstance(cached.get("data"), dict):
                 logger.warning("Доход: отдаём сохранённый кэш для driver=%s после ошибки Fleet API", driver_id)
-                return cached["data"]
+                stale_data = dict(cached["data"])
+                stale_data["stale"] = True
+                return stale_data
             raise
 
 
