@@ -501,9 +501,37 @@ def _save_fleet_response_cache() -> None:
 
 
 
-# Ограничиваем параллельные запросы к Fleet API при массовом использовании.
-FLEET_REQUEST_CONCURRENCY = max(1, min(8, int(os.getenv("FLEET_REQUEST_CONCURRENCY", "4"))))
-FLEET_REQUEST_SEMAPHORE = asyncio.Semaphore(FLEET_REQUEST_CONCURRENCY)
+# Независимые лимиты не дают фоновым трекам блокировать критичные запросы.
+FLEET_ORDERS_CONCURRENCY = max(1, min(6, int(os.getenv("FLEET_ORDERS_CONCURRENCY", "2"))))
+FLEET_TRANSACTIONS_CONCURRENCY = max(1, min(4, int(os.getenv("FLEET_TRANSACTIONS_CONCURRENCY", "2"))))
+FLEET_TRACK_CONCURRENCY = max(1, min(2, int(os.getenv("FLEET_TRACK_CONCURRENCY", "1"))))
+FLEET_MISC_CONCURRENCY = max(1, min(4, int(os.getenv("FLEET_MISC_CONCURRENCY", "2"))))
+FLEET_ORDERS_SEMAPHORE = asyncio.Semaphore(FLEET_ORDERS_CONCURRENCY)
+FLEET_TRANSACTIONS_SEMAPHORE = asyncio.Semaphore(FLEET_TRANSACTIONS_CONCURRENCY)
+FLEET_TRACK_SEMAPHORE = asyncio.Semaphore(FLEET_TRACK_CONCURRENCY)
+FLEET_MISC_SEMAPHORE = asyncio.Semaphore(FLEET_MISC_CONCURRENCY)
+FLEET_REQUEST_METRICS: dict[str, dict[str, int]] = defaultdict(
+    lambda: {"active": 0, "peak": 0, "requests": 0, "timeouts": 0, "retry_success": 0}
+)
+FLEET_METRICS_LOCK = asyncio.Lock()
+
+def _fleet_request_group(path: str) -> str:
+    if path == "/v1/parks/orders/track":
+        return "tracks"
+    if path in ("/v2/parks/transactions/list", "/v2/parks/driver-profiles/transactions/list"):
+        return "transactions"
+    if path == "/v2/parks/orders/list":
+        return "orders"
+    return "misc"
+
+def _fleet_semaphore(path: str) -> asyncio.Semaphore:
+    group = _fleet_request_group(path)
+    return {
+        "tracks": FLEET_TRACK_SEMAPHORE,
+        "transactions": FLEET_TRANSACTIONS_SEMAPHORE,
+        "orders": FLEET_ORDERS_SEMAPHORE,
+    }.get(group, FLEET_MISC_SEMAPHORE)
+
 
 PENDING_PROFILES: dict[str, list[dict[str, Any]]] = {}
 _FILE_LOCKS: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -2793,21 +2821,26 @@ async def _fetch_order_track_km(
 
 
 _ORDER_TRACK_REFRESH_TASKS: set[str] = set()
+_ORDER_DISTANCE_WRITE_LOCK = asyncio.Lock()
 
 
 def _schedule_order_track_refresh(park: dict[str, str], order_id: str) -> None:
     cache_key = f"{park['park_id']}:{order_id}"
     if cache_key in _ORDER_TRACK_REFRESH_TASKS:
+        logger.debug("orders/track: повторная задача пропущена order=%s", order_id)
         return
     _ORDER_TRACK_REFRESH_TASKS.add(cache_key)
 
     async def _refresh() -> None:
         try:
+            # Отдельный семафор с лимитом 1 держит фоновую работу ниже приоритетом
+            # и не занимает слоты запросов заказов или транзакций.
             async with aiohttp.ClientSession() as session:
                 km = await _fetch_order_track_km(session, park, order_id)
-            known = _load_order_distances()
-            known[cache_key] = {"km": round(km, 3), "ts": time.time()}
-            _write_json(ORDER_DISTANCES_FILE, known)
+            async with _ORDER_DISTANCE_WRITE_LOCK:
+                known = _load_order_distances()
+                known[cache_key] = {"km": round(km, 3), "ts": time.time()}
+                _write_json(ORDER_DISTANCES_FILE, known)
             logger.info("orders/track: фоновое расстояние сохранено order=%s km=%.3f", order_id, km)
         except Exception as exc:
             logger.warning("orders/track: фоновая загрузка не удалась order=%s: %s", order_id, exc)
@@ -2956,9 +2989,11 @@ async def _post_fleet_with_retry(
     request_timeout_sec: int = 25,
 ) -> dict[str, Any]:
     url = f"{FLEET_API_URL}{path}"
+    group = _fleet_request_group(path)
+    semaphore = _fleet_semaphore(path)
     last_err = ""
+    had_retryable_failure = False
     for attempt in range(max_attempts):
-        # У orders/track order_id и park_id передаются в query string, не в JSON body.
         request_params = None
         request_payload = payload
         if path == "/v1/parks/orders/track":
@@ -2968,70 +3003,77 @@ async def _post_fleet_with_retry(
             }
             request_payload = None
         try:
-            async with FLEET_REQUEST_SEMAPHORE:
-                async with session.post(
-                    url,
-                    params=request_params,
-                    headers=_yandex_headers(park),
-                    json=request_payload,
-                    timeout=aiohttp.ClientTimeout(total=request_timeout_sec),
-                ) as resp:
-                    response_text = await resp.text()
-                    logger.info(
-                        "Fleet API response: endpoint=%s status=%s attempt=%s/%s body_preview=%r",
-                        path, resp.status, attempt + 1, max_attempts, response_text[:350],
-                    )
-                    if resp.status == 429:
-                        retry_after_hdr = resp.headers.get("Retry-After")
+            async with semaphore:
+                async with FLEET_METRICS_LOCK:
+                    metric = FLEET_REQUEST_METRICS[group]
+                    metric["active"] += 1
+                    metric["requests"] += 1
+                    metric["peak"] = max(metric["peak"], metric["active"])
+                    active_now = metric["active"]
+                    peak_now = metric["peak"]
+                try:
+                    async with session.post(
+                        url,
+                        params=request_params,
+                        headers=_yandex_headers(park),
+                        json=request_payload,
+                        timeout=aiohttp.ClientTimeout(total=request_timeout_sec),
+                    ) as resp:
+                        response_text = await resp.text()
+                        logger.info(
+                            "Fleet API response: group=%s active=%s peak=%s endpoint=%s status=%s attempt=%s/%s body_preview=%r",
+                            group, active_now, peak_now, path, resp.status, attempt + 1, max_attempts, response_text[:350],
+                        )
+                        if resp.status == 429:
+                            retry_after_hdr = resp.headers.get("Retry-After")
+                            try:
+                                wait_sec = max(1.5, float(retry_after_hdr)) if retry_after_hdr else 1.5 * (2 ** attempt)
+                            except (TypeError, ValueError):
+                                wait_sec = 1.5 * (2 ** attempt)
+                            last_err = "HTTP 429"
+                            had_retryable_failure = True
+                            logger.warning(
+                                "Fleet API rate limit: group=%s endpoint=%s attempt=%s/%s retry_after=%s",
+                                group, path, attempt + 1, max_attempts, wait_sec,
+                            )
+                            if attempt + 1 < max_attempts:
+                                await asyncio.sleep(wait_sec)
+                                continue
+                            break
+                        if resp.status == 403:
+                            logger.error(
+                                "Fleet API authorization rejected: endpoint=%s park_id_present=%s client_id_present=%s fleet_key_present=%s",
+                                path, bool(park.get("park_id")), bool(park.get("client_id")), bool(park.get("api_key")),
+                            )
+                            raise RuntimeError(f"Fleet API HTTP 403 on {path}: access denied; response={response_text[:350]!r}")
+                        if resp.status != 200:
+                            raise RuntimeError(f"Fleet API HTTP {resp.status} on {path}: {response_text[:350]!r}")
                         try:
-                            wait_sec = max(1.5, float(retry_after_hdr)) if retry_after_hdr else 1.5 * (2 ** attempt)
-                        except (TypeError, ValueError):
-                            wait_sec = 1.5 * (2 ** attempt)
-                        last_err = "HTTP 429"
-                        logger.warning(
-                            "Fleet API rate limit: endpoint=%s attempt=%s/%s retry_after=%s",
-                            path, attempt + 1, max_attempts, wait_sec,
-                        )
-                        if attempt + 1 < max_attempts:
-                            await asyncio.sleep(wait_sec)
-                            continue
-                        break
-                    if resp.status == 403:
-                        logger.error(
-                            "Fleet API authorization rejected: endpoint=%s park_id_present=%s "
-                            "client_id_present=%s fleet_key_present=%s",
-                            path, bool(park.get("park_id")), bool(park.get("client_id")),
-                            bool(park.get("api_key")),
-                        )
-                        raise RuntimeError(
-                            f"Fleet API HTTP 403 on {path}: access denied; response={response_text[:350]!r}"
-                        )
-                    if resp.status != 200:
-                        raise RuntimeError(
-                            f"Fleet API HTTP {resp.status} on {path}: {response_text[:350]!r}"
-                        )
-                    try:
-                        return json.loads(response_text)
-                    except (json.JSONDecodeError, TypeError) as exc:
-                        logger.exception(
-                            "Fleet API returned invalid JSON: endpoint=%s exception_type=%s exception=%r",
-                            path, type(exc).__name__, exc,
-                        )
-                        raise RuntimeError(
-                            f"Fleet API invalid JSON on {path}: {type(exc).__name__}: {exc!r}"
-                        ) from exc
+                            result = json.loads(response_text)
+                        except (json.JSONDecodeError, TypeError) as exc:
+                            logger.exception("Fleet API returned invalid JSON: endpoint=%s exception_type=%s exception=%r", path, type(exc).__name__, exc)
+                            raise RuntimeError(f"Fleet API invalid JSON on {path}: {type(exc).__name__}: {exc!r}") from exc
+                        if had_retryable_failure:
+                            async with FLEET_METRICS_LOCK:
+                                FLEET_REQUEST_METRICS[group]["retry_success"] += 1
+                            logger.info("Fleet API retry succeeded: group=%s endpoint=%s attempt=%s/%s", group, path, attempt + 1, max_attempts)
+                        return result
+                finally:
+                    async with FLEET_METRICS_LOCK:
+                        FLEET_REQUEST_METRICS[group]["active"] = max(0, FLEET_REQUEST_METRICS[group]["active"] - 1)
         except (asyncio.TimeoutError, aiohttp.ClientError) as exc:
             last_err = f"{type(exc).__name__}: {exc!r}"
+            had_retryable_failure = True
+            async with FLEET_METRICS_LOCK:
+                FLEET_REQUEST_METRICS[group]["timeouts"] += 1
             logger.warning(
-                "Fleet API transport failure: endpoint=%s attempt=%s/%s exception_type=%s exception=%r",
-                path, attempt + 1, max_attempts, type(exc).__name__, exc,
+                "Fleet API transport failure: group=%s endpoint=%s attempt=%s/%s exception_type=%s exception=%r",
+                group, path, attempt + 1, max_attempts, type(exc).__name__, exc,
             )
             if attempt + 1 < max_attempts:
                 await asyncio.sleep(min(2 ** attempt, 8))
                 continue
-            raise RuntimeError(
-                f"Fleet API transport failure on {path}: {type(exc).__name__}: {exc!r}"
-            ) from exc
+            raise RuntimeError(f"Fleet API transport failure on {path}: {type(exc).__name__}: {exc!r}") from exc
     raise RuntimeError(last_err or "Fleet API request failed")
 
 
@@ -5159,7 +5201,7 @@ async def _get_courier_supply_hours(
         "period_to": period_to.isoformat(timespec="seconds"),
     }
     url = f"{FLEET_API_URL}/v2/parks/contractors/supply-hours"
-    async with FLEET_REQUEST_SEMAPHORE:
+    async with FLEET_MISC_SEMAPHORE:
         async with session.get(
             url,
             params=params,
