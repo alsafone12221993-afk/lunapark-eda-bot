@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 import aiohttp
+import asyncpg
 from aiohttp import web
 
 # ================= КОНФИГУРАЦИЯ =================
@@ -533,6 +534,114 @@ FLEET_REQUEST_METRICS: dict[str, dict[str, int]] = defaultdict(
 )
 FLEET_METRICS_LOCK = asyncio.Lock()
 
+# PostgreSQL хранит долговременный снимок Fleet-кэша. JSON-файл остаётся
+# резервной копией и механизмом миграции существующих данных.
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+_POSTGRES_POOL: asyncpg.Pool | None = None
+_POSTGRES_CACHE_KEY = "fleet_response_cache_v1"
+_POSTGRES_CACHE_WORKER_INTERVAL_SEC = 15
+
+
+async def _init_postgres_cache() -> bool:
+    global _POSTGRES_POOL
+    if not DATABASE_URL:
+        logger.warning("DATABASE_URL не задан: PostgreSQL отключён, используется локальный JSON-кэш")
+        return False
+    try:
+        _POSTGRES_POOL = await asyncpg.create_pool(
+            dsn=DATABASE_URL,
+            min_size=1,
+            max_size=5,
+            command_timeout=15,
+            timeout=10,
+        )
+        async with _POSTGRES_POOL.acquire() as conn:
+            await conn.execute(
+                """CREATE TABLE IF NOT EXISTS bot_state (
+                    state_key TEXT PRIMARY KEY,
+                    payload JSONB NOT NULL,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )"""
+            )
+            stored = await conn.fetchval(
+                "SELECT payload::text FROM bot_state WHERE state_key = $1",
+                _POSTGRES_CACHE_KEY,
+            )
+        if stored:
+            parsed = json.loads(stored)
+            if isinstance(parsed, dict):
+                _write_json(FLEET_CACHE_FILE, parsed)
+                logger.info("PostgreSQL: восстановлен Fleet cache из базы")
+        else:
+            logger.info("PostgreSQL: сохранённая копия Fleet cache не найдена; выполняется первичная миграция JSON")
+            await _persist_fleet_cache_to_postgres()
+        # Важно: загружаем глобальные кэши только после восстановления БД.
+        for cache in (INCOME_CACHE, DRIVER_FINES_CACHE, DRIVER_TRANSACTIONS_CACHE,
+                      PARK_TRANSACTIONS_CACHE, PARK_ORDERS_CACHE):
+            cache.clear()
+        ADMIN_ORDERS_CACHE["ts"] = 0.0
+        ADMIN_ORDERS_CACHE["data"] = None
+        _load_fleet_response_cache()
+        return True
+    except Exception:
+        logger.exception("PostgreSQL: не удалось подключиться или восстановить Fleet cache; продолжаем с JSON")
+        if _POSTGRES_POOL is not None:
+            await _POSTGRES_POOL.close()
+            _POSTGRES_POOL = None
+        return False
+
+
+async def _persist_fleet_cache_to_postgres() -> bool:
+    if _POSTGRES_POOL is None:
+        return False
+    try:
+        payload = _read_json(FLEET_CACHE_FILE, {})
+        if not isinstance(payload, dict):
+            return False
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        async with _POSTGRES_POOL.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO bot_state (state_key, payload, updated_at)
+                   VALUES ($1, $2::jsonb, NOW())
+                   ON CONFLICT (state_key) DO UPDATE
+                   SET payload = EXCLUDED.payload, updated_at = NOW()""",
+                _POSTGRES_CACHE_KEY, encoded,
+            )
+        return True
+    except Exception:
+        logger.exception("PostgreSQL: не удалось сохранить Fleet cache")
+        return False
+
+
+async def postgres_cache_worker() -> None:
+    """Периодически зеркалирует Fleet JSON cache в PostgreSQL."""
+    last_mtime = -1.0
+    while True:
+        try:
+            await asyncio.sleep(_POSTGRES_CACHE_WORKER_INTERVAL_SEC)
+            if _POSTGRES_POOL is None:
+                continue
+            try:
+                mtime = os.path.getmtime(FLEET_CACHE_FILE)
+            except OSError:
+                continue
+            if mtime != last_mtime:
+                if await _persist_fleet_cache_to_postgres():
+                    last_mtime = mtime
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("PostgreSQL cache worker error")
+
+
+async def _close_postgres_cache() -> None:
+    global _POSTGRES_POOL
+    if _POSTGRES_POOL is not None:
+        await _persist_fleet_cache_to_postgres()
+        await _POSTGRES_POOL.close()
+        _POSTGRES_POOL = None
+
+
 # Один HTTP-клиент для всех обращений к Fleet API: повторное использование TCP/TLS-соединений.
 _FLEET_HTTP_SESSION: aiohttp.ClientSession | None = None
 _FLEET_HTTP_SESSION_LOCK = asyncio.Lock()
@@ -906,7 +1015,7 @@ def _write_json(path: str, data: Any) -> None:
     os.replace(tmp_path, path)
 
 
-_load_fleet_response_cache()
+# Fleet cache загружается после подключения PostgreSQL в on_startup.
 
 
 def normalize_phone(raw_phone: str) -> str:
@@ -7743,6 +7852,9 @@ async def wazzup_register_webhook() -> None:
 
 
 async def on_startup(app: web.Application) -> None:
+    postgres_ready = await _init_postgres_cache()
+    if postgres_ready:
+        app["postgres_cache_worker"] = asyncio.create_task(postgres_cache_worker())
     await _get_fleet_http_session()
     logger.info("Fleet API: общий HTTP-клиент создан (keep-alive, pool limit=20, per-host=8)")
     app["delayed_worker"] = asyncio.create_task(delayed_notifications_worker())
@@ -7788,7 +7900,7 @@ async def on_startup(app: web.Application) -> None:
 
 
 async def on_cleanup(app: web.Application) -> None:
-    for task_key in ("polling_task", "delayed_worker", "ephemeral_worker", "demand_worker", "fleet_metrics_worker", "wazzup_webhook_task"):
+    for task_key in ("polling_task", "delayed_worker", "ephemeral_worker", "demand_worker", "fleet_metrics_worker", "wazzup_webhook_task", "postgres_cache_worker"):
         task = app.get(task_key)
         if task:
             task.cancel()
@@ -7796,6 +7908,7 @@ async def on_cleanup(app: web.Application) -> None:
                 await task
             except asyncio.CancelledError:
                 pass
+    await _close_postgres_cache()
     await _close_fleet_http_session()
 
 
