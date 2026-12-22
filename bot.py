@@ -430,6 +430,7 @@ DRIVER_FINES_CACHE: dict[str, dict[str, Any]] = {}
 DRIVER_FINES_TTL_SEC = 300
 # Сырые транзакции для дохода и корректировок. Ключ — парк + профиль курьера.
 DRIVER_TRANSACTIONS_CACHE: dict[str, dict[str, Any]] = {}
+TRANSACTION_CACHE_TTL_SEC = 300
 _TRANSACTION_LOCKS: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
 # Долговременный кэш успешных ответов Fleet API. Хранится в DATA_DIR,
@@ -3200,7 +3201,7 @@ async def _fetch_driver_orders_window(
         }
         if cursor:
             payload["cursor"] = cursor
-        data = await _post_fleet_with_retry(session, park, "/v1/parks/orders/list", payload)
+        data = await _post_fleet_with_retry(session, park, "/v2/parks/orders/list", payload)
         batch = [o for o in (data.get("orders") or []) if isinstance(o, dict)]
         orders.extend(batch)
         next_cursor = data.get("cursor")
@@ -4579,7 +4580,7 @@ async def collect_price_demand_snapshot(
                     profile = order.get("driver_profile") or {}
                     driver_id = str(profile.get("id") or order.get("driver_id") or "").strip()
                     city = _normalize_city_key(str(
-                        order.get("city") or order.get("city_name") or profile.get("city") or ""
+                        order.get("eats_courier_city") or order.get("city") or order.get("city_name") or profile.get("city") or ""
                     ))
                     if city not in stats:
                         city = city_by_driver.get(driver_id, "")
@@ -4839,6 +4840,16 @@ async def _get_cached_driver_transactions(
 ) -> list[dict[str, Any]]:
     cache_key = f"{park['park_id']}:{driver_id}"
     async with _TRANSACTION_LOCKS[cache_key]:
+        cached = DRIVER_TRANSACTIONS_CACHE.get(cache_key)
+        current_month = datetime.now(MSK_TZ).strftime("%Y-%m")
+        if (
+            isinstance(cached, dict)
+            and cached.get("month") == current_month
+            and not cached.get("stale")
+            and isinstance(cached.get("items"), list)
+            and time.time() - float(cached.get("updated_at") or 0) < TRANSACTION_CACHE_TTL_SEC
+        ):
+            return [x for x in cached["items"] if isinstance(x, dict)]
         try:
             return await _refresh_cached_driver_transactions(session, park, driver_id, cache_key)
         except Exception:
