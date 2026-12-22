@@ -546,6 +546,7 @@ async def _init_postgres_cache() -> bool:
     global _POSTGRES_POOL
     if not DATABASE_URL:
         logger.warning("DATABASE_URL не задан: PostgreSQL отключён, используется локальный JSON-кэш")
+        _load_fleet_response_cache()
         return False
     try:
         _POSTGRES_POOL = await asyncpg.create_pool(
@@ -588,6 +589,7 @@ async def _init_postgres_cache() -> bool:
         if _POSTGRES_POOL is not None:
             await _POSTGRES_POOL.close()
             _POSTGRES_POOL = None
+        _load_fleet_response_cache()
         return False
 
 
