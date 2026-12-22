@@ -460,6 +460,7 @@ def _load_fleet_response_cache() -> None:
                     "month": str(item.get("month") or ""),
                     "updated_at": float(item.get("updated_at") or 0),
                     "stale": bool(item.get("stale", False)),
+                    "last_full_sync": float(item.get("last_full_sync") or 0),
                     "items": [x for x in item["items"] if isinstance(x, dict)],
                 }
     if isinstance(transactions, dict):
@@ -518,6 +519,40 @@ FLEET_REQUEST_METRICS: dict[str, dict[str, int]] = defaultdict(
     }
 )
 FLEET_METRICS_LOCK = asyncio.Lock()
+
+# Один HTTP-клиент для всех обращений к Fleet API: повторное использование TCP/TLS-соединений.
+_FLEET_HTTP_SESSION: aiohttp.ClientSession | None = None
+_FLEET_HTTP_SESSION_LOCK = asyncio.Lock()
+
+
+async def _get_fleet_http_session(fallback: aiohttp.ClientSession | None = None) -> aiohttp.ClientSession:
+    global _FLEET_HTTP_SESSION
+    if _FLEET_HTTP_SESSION is not None and not _FLEET_HTTP_SESSION.closed:
+        return _FLEET_HTTP_SESSION
+    async with _FLEET_HTTP_SESSION_LOCK:
+        if _FLEET_HTTP_SESSION is None or _FLEET_HTTP_SESSION.closed:
+            connector = aiohttp.TCPConnector(
+                limit=20,
+                limit_per_host=8,
+                ttl_dns_cache=300,
+                keepalive_timeout=30,
+                enable_cleanup_closed=True,
+            )
+            _FLEET_HTTP_SESSION = aiohttp.ClientSession(
+                connector=connector,
+                timeout=aiohttp.ClientTimeout(total=70, connect=15, sock_read=60),
+                headers={"Connection": "keep-alive"},
+            )
+    return _FLEET_HTTP_SESSION
+
+
+async def _close_fleet_http_session() -> None:
+    global _FLEET_HTTP_SESSION
+    async with _FLEET_HTTP_SESSION_LOCK:
+        if _FLEET_HTTP_SESSION is not None and not _FLEET_HTTP_SESSION.closed:
+            await _FLEET_HTTP_SESSION.close()
+        _FLEET_HTTP_SESSION = None
+
 
 async def fleet_metrics_worker() -> None:
     """Периодически выводит агрегированную статистику Fleet API без пользовательских данных."""
@@ -3015,6 +3050,7 @@ async def _post_fleet_with_retry(
     request_timeout_sec: int = 25,
 ) -> dict[str, Any]:
     url = f"{FLEET_API_URL}{path}"
+    http_session = await _get_fleet_http_session(session)
     group = _fleet_request_group(path)
     semaphore = _fleet_semaphore(path)
     last_err = ""
@@ -3042,7 +3078,7 @@ async def _post_fleet_with_retry(
                     active_now = metric["active"]
                     peak_now = metric["peak"]
                 try:
-                    async with session.post(
+                    async with http_session.post(
                         url,
                         params=request_params,
                         headers=_yandex_headers(park),
@@ -5022,12 +5058,16 @@ async def _get_cached_park_transactions(
         now = now_local.astimezone(timezone.utc)
         month_start = now_local.replace(day=1, hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
         if isinstance(cached, dict) and cached.get("month") == month_key and isinstance(cached.get("items"), list):
-            # Первый раз загружаем месяц, далее догружаем скользящие 7 дней.
-            dt_from = max(month_start, now - timedelta(days=7))
             existing = [x for x in cached["items"] if isinstance(x, dict)]
+            last_full_sync = float(cached.get("last_full_sync") or 0)
+            full_sync_due = not last_full_sync or (time.time() - last_full_sync) >= 86400
+            # Между полными сверками забираем только последние 48 часов.
+            # Перекрытие защищает от задержанных и поздно появившихся операций.
+            dt_from = month_start if full_sync_due else max(month_start, now - timedelta(hours=48))
         else:
-            dt_from = month_start
             existing = []
+            full_sync_due = True
+            dt_from = month_start
 
         try:
             fresh = await _fetch_park_transactions(session, park, dt_from, now)
@@ -5044,6 +5084,7 @@ async def _get_cached_park_transactions(
                 "month": month_key,
                 "updated_at": time.time(),
                 "stale": False,
+                "last_full_sync": time.time() if full_sync_due else float((cached or {}).get("last_full_sync") or 0),
                 "items": items,
             }
             _save_fleet_response_cache()
@@ -5248,8 +5289,9 @@ async def _get_courier_supply_hours(
         "period_to": period_to.isoformat(timespec="seconds"),
     }
     url = f"{FLEET_API_URL}/v2/parks/contractors/supply-hours"
+    http_session = await _get_fleet_http_session(session)
     async with FLEET_MISC_SEMAPHORE:
-        async with session.get(
+        async with http_session.get(
             url,
             params=params,
             headers=_yandex_headers(park),
@@ -7482,6 +7524,8 @@ async def wazzup_register_webhook() -> None:
 
 
 async def on_startup(app: web.Application) -> None:
+    await _get_fleet_http_session()
+    logger.info("Fleet API: общий HTTP-клиент создан (keep-alive, pool limit=20, per-host=8)")
     app["delayed_worker"] = asyncio.create_task(delayed_notifications_worker())
     app["ephemeral_worker"] = asyncio.create_task(ephemeral_cleaner_worker())
     app["demand_worker"] = asyncio.create_task(demand_monitor_worker())
@@ -7533,6 +7577,7 @@ async def on_cleanup(app: web.Application) -> None:
                 await task
             except asyncio.CancelledError:
                 pass
+    await _close_fleet_http_session()
 
 
 def create_app() -> web.Application:
