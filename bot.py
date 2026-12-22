@@ -5237,7 +5237,7 @@ def _format_period_block(title: str, p: dict[str, Any], icon: str, word: str) ->
 _COURIER_WARMUP_TASKS: dict[str, asyncio.Task] = {}
 
 
-def schedule_courier_data_warmup(driver: dict[str, Any]) -> None:
+def schedule_courier_data_warmup(chat_id: int | str, driver: dict[str, Any]) -> None:
     """Прогревает кэш дохода, статистики и корректировок после авторизации."""
     key = f"{driver.get('park_id')}:{driver.get('id')}"
     current = _COURIER_WARMUP_TASKS.get(key)
@@ -5252,7 +5252,7 @@ def schedule_courier_data_warmup(driver: dict[str, Any]) -> None:
                     _get_driver_income(session, park, driver["id"], force_refresh=False),
                     _get_driver_orders_stats(
                         session, park, driver["id"],
-                        goal_start_dt=get_goal_start_dt(0), force_refresh=False
+                        goal_start_dt=get_goal_start_dt(chat_id), force_refresh=False
                     ),
                     _get_driver_adjustments_list(session, park, driver["id"], force_refresh=False),
                     return_exceptions=True,
@@ -5315,10 +5315,10 @@ async def get_saved_profile_or_redirect(chat_id: int | str) -> dict[str, Any] | 
     if preferred_park_id:
         for p in profiles:
             if p["park_id"] == preferred_park_id:
-                schedule_courier_data_warmup(p)
+                schedule_courier_data_warmup(chat_id, p)
                 return p
     selected = profiles[0]
-    schedule_courier_data_warmup(selected)
+    schedule_courier_data_warmup(chat_id, selected)
     return selected
 
 
