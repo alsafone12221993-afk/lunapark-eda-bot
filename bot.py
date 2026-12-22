@@ -2912,6 +2912,7 @@ async def _post_fleet_with_retry(
     path: str,
     payload: dict[str, Any],
     max_attempts: int = 4,
+    request_timeout_sec: int = 25,
 ) -> dict[str, Any]:
     url = f"{FLEET_API_URL}{path}"
     last_err = ""
@@ -2932,7 +2933,7 @@ async def _post_fleet_with_retry(
                     params=request_params,
                     headers=_yandex_headers(park),
                     json=request_payload,
-                    timeout=aiohttp.ClientTimeout(total=25),
+                    timeout=aiohttp.ClientTimeout(total=request_timeout_sec),
                 ) as resp:
                     response_text = await resp.text()
                     logger.info(
@@ -4769,6 +4770,7 @@ async def _fetch_driver_transactions(
     dt_from: datetime,
     dt_to: datetime,
 ) -> list[dict[str, Any]]:
+    """Загружает транзакции курьера только через документированный Fleet API v2."""
     base_payload: dict[str, Any] = {
         "query": {
             "park": {
@@ -4776,36 +4778,48 @@ async def _fetch_driver_transactions(
                 "driver_profile": {"id": driver_id},
                 "transaction": {
                     "event_at": {
-                        "from": dt_from.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                        "to": dt_to.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "from": dt_from.isoformat(timespec="seconds"),
+                        "to": dt_to.isoformat(timespec="seconds"),
                     }
                 },
             }
         },
-        "limit": 200,
+        "limit": 1000,
     }
-    last_exc: Exception | None = None
-    for ep in ("/v2/parks/driver-profiles/transactions/list", "/v1/parks/driver-profiles/transactions/list"):
-        result: list[dict[str, Any]] = []
-        cursor: Any = None
-        try:
-            for _ in range(10):
-                payload = dict(base_payload)
-                if cursor:
-                    payload["cursor"] = cursor
-                data = await _post_fleet_with_retry(session, park, ep, payload, max_attempts=2)
-                raw_tx = data.get("transactions") or data.get("items") or data.get("driver_transactions") or []
-                batch = [x for x in raw_tx if isinstance(x, dict)] if isinstance(raw_tx, list) else []
-                result.extend(batch)
-                next_cursor = data.get("cursor")
-                if not batch or not next_cursor or next_cursor == cursor:
-                    break
-                cursor = next_cursor
+
+    result: list[dict[str, Any]] = []
+    cursor: Any = None
+    max_pages = 20
+    for page in range(max_pages):
+        payload = dict(base_payload)
+        if cursor:
+            payload["cursor"] = cursor
+
+        data = await _post_fleet_with_retry(
+            session,
+            park,
+            "/v2/parks/driver-profiles/transactions/list",
+            payload,
+            max_attempts=4,
+            request_timeout_sec=45,
+        )
+        raw_tx = data.get("transactions") or data.get("items") or data.get("driver_transactions") or []
+        batch = [x for x in raw_tx if isinstance(x, dict)] if isinstance(raw_tx, list) else []
+        result.extend(batch)
+
+        next_cursor = data.get("cursor")
+        if not next_cursor:
             return result
-        except Exception as exc:
-            last_exc = exc
-            continue
-    raise RuntimeError(f"transactions/list недоступен: {last_exc}")
+        if next_cursor == cursor:
+            raise RuntimeError(
+                f"Fleet transactions pagination cursor не изменился: driver={driver_id}, page={page + 1}"
+            )
+        cursor = next_cursor
+
+    raise RuntimeError(
+        f"Fleet transactions pagination превысила лимит {max_pages} страниц: "
+        f"driver={driver_id}; данные не будут сохранены как полные"
+    )
 
 
 def _transaction_cache_item_key(tx: dict[str, Any]) -> str:
@@ -4825,7 +4839,20 @@ async def _get_cached_driver_transactions(
 ) -> list[dict[str, Any]]:
     cache_key = f"{park['park_id']}:{driver_id}"
     async with _TRANSACTION_LOCKS[cache_key]:
-        return await _refresh_cached_driver_transactions(session, park, driver_id, cache_key)
+        try:
+            return await _refresh_cached_driver_transactions(session, park, driver_id, cache_key)
+        except Exception:
+            cached = DRIVER_TRANSACTIONS_CACHE.get(cache_key)
+            cached_items = cached.get("items") if isinstance(cached, dict) else None
+            if isinstance(cached_items, list) and cached_items:
+                cached["stale"] = True
+                logger.warning(
+                    "Fleet transactions: API недоступен, используем сохранённые операции "
+                    "driver=%s count=%s updated_at=%s",
+                    driver_id, len(cached_items), cached.get("updated_at"),
+                )
+                return [x for x in cached_items if isinstance(x, dict)]
+            raise
 
 
 async def _refresh_cached_driver_transactions(
@@ -4867,6 +4894,7 @@ async def _refresh_cached_driver_transactions(
     DRIVER_TRANSACTIONS_CACHE[cache_key] = {
         "month": month_key,
         "updated_at": time.time(),
+        "stale": False,
         "items": items,
     }
     _save_fleet_response_cache()
@@ -4961,6 +4989,9 @@ async def _get_driver_income_refresh(
         "month": round(totals["month"], 2),
         "tx_count": used,
         "best_weekday": best_weekday,
+        "stale": bool(
+            (DRIVER_TRANSACTIONS_CACHE.get(cache_key) or {}).get("stale", False)
+        ),
     }
     INCOME_CACHE[cache_key] = {"ts": now_mono, "data": data}
     _save_fleet_response_cache()
@@ -5000,7 +5031,10 @@ def _build_income_text(inc: dict[str, Any]) -> str:
         lines += ["", f"Лучший день недели — {_WEEKDAYS_RU[int(best)]}. Так держать! 💪"]
     elif week > 0:
         lines += ["", "Так держать! 💪"]
-    lines += ["", "Суммы по данным парка и могут обновляться. Если что-то не сходится, жми «❓ Помощь»."]
+    if inc.get("stale"):
+        lines += ["", "⚠️ Показаны последние сохранённые данные: сейчас сервис Яндекса временно не отвечает."]
+    else:
+        lines += ["", "Суммы по данным парка и могут обновляться. Если что-то не сходится, жми «❓ Помощь»."]
     return "\n".join(lines)
 
 
