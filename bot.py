@@ -4296,6 +4296,11 @@ def _extract_order_local_date(order: dict[str, Any]) -> str | None:
 
 
 async def build_orders_admin_text(force_refresh: bool = False) -> str:
+    async with _ADMIN_ORDERS_LOCK:
+        return await _build_orders_admin_text_impl(force_refresh=force_refresh)
+
+
+async def _build_orders_admin_text_impl(force_refresh: bool = False) -> str:
     """Выполненные заказы за текущий день по курьерам и сумме цен."""
     now_mono = time.monotonic()
     cached = ADMIN_ORDERS_CACHE.get("data")
@@ -4350,8 +4355,16 @@ async def build_orders_admin_text(force_refresh: bool = False) -> str:
             "parks_total": len(PARKS_CONFIG),
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
-        ADMIN_ORDERS_CACHE["ts"] = now_mono
-        ADMIN_ORDERS_CACHE["data"] = data
+        if parks_ok > 0:
+            ADMIN_ORDERS_CACHE["ts"] = time.time()
+            ADMIN_ORDERS_CACHE["data"] = data
+            _save_fleet_response_cache()
+        elif ADMIN_ORDERS_CACHE.get("data"):
+            logger.warning("Заказы: Fleet API недоступен, отдаём последний успешный кэш")
+            data = ADMIN_ORDERS_CACHE["data"]
+        else:
+            ADMIN_ORDERS_CACHE["ts"] = time.time()
+            ADMIN_ORDERS_CACHE["data"] = data
 
     lines = ["📦 ЗАКАЗЫ — СЕГОДНЯ", ""]
     daily = data.get("daily") if isinstance(data.get("daily"), dict) else {}
