@@ -713,6 +713,7 @@ def kb_courier_cabinet(show_bonus: bool = True) -> dict[str, Any]:
             ["🎒 Термокороб"],
             ["🤖 ИИ-помощник", "❓ Помощь"],
             ["📚 Как работать курьеру"],
+            ["🏆 Итоги 2026 в Лунапарк Еде"],
             ["⬅️ В начало"],
         ]
     return _reply_kb(rows)
