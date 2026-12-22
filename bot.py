@@ -4537,8 +4537,10 @@ async def collect_price_demand_snapshot(
         for park in PARKS_CONFIG:
             try:
                 city_by_driver: dict[str, str] = {}
+                profiles_loaded = False
                 try:
                     drivers = await get_cached_drivers(session, park, force_refresh=False)
+                    profiles_loaded = True
                     for item in drivers:
                         if not isinstance(item, dict):
                             continue
@@ -4585,7 +4587,8 @@ async def collect_price_demand_snapshot(
 
                     driver_key = f'{park.get("park_id", "")}:{driver_id}'
                     # Если список профилей недоступен, используем курьеров с заказами как резервный знаменатель.
-                    stats[city]["working"].add(driver_key)
+                    if not profiles_loaded:
+                        stats[city]["working"].add(driver_key)
                     stats[city]["orders"] += 1
                     price = _extract_order_price(order)
                     if price <= 0:
