@@ -3379,7 +3379,10 @@ async def _fetch_driver_orders_window(
         }
         if cursor:
             payload["cursor"] = cursor
-        data = await _post_fleet_with_retry(session, park, "/v2/parks/orders/list", payload)
+        data = await _post_fleet_with_retry(
+            session, park, "/v2/parks/orders/list", payload,
+            max_attempts=2, request_timeout_sec=18,
+        )
         batch = [o for o in (data.get("orders") or []) if isinstance(o, dict)]
         orders.extend(batch)
         next_cursor = data.get("cursor")
@@ -4486,9 +4489,19 @@ async def _get_cached_park_orders_today(
             if last_updated_at else now - timedelta(minutes=30)
         )
         dt_from = cutoff if full_sync_due else max(cutoff, incremental_from)
-        fresh = await _fetch_park_orders_window(
-            session, park, dt_from, now, date_field="ended_at", completed_only=True
-        )
+        try:
+            fresh = await _fetch_park_orders_window(
+                session, park, dt_from, now, date_field="ended_at", completed_only=True
+            )
+        except Exception as exc:
+            if has_current_day_cache and existing:
+                logger.warning(
+                    "Fleet park orders: API недоступен, отдаём последний сохранённый кэш park=%s count=%s error=%s",
+                    park_id, len(existing), str(exc)[:180],
+                )
+                return existing
+            raise
+
         merged: dict[str, dict[str, Any]] = {}
         for order in (existing if not full_sync_due else []) + fresh:
             order_id = str(order.get("id") or "").strip()
@@ -5371,25 +5384,33 @@ async def _get_courier_supply_hours(
     period_from: datetime,
     period_to: datetime,
 ) -> int:
-    params = {
-        "contractor_profile_id": driver_id,
-        "period_from": period_from.isoformat(timespec="seconds"),
-        "period_to": period_to.isoformat(timespec="seconds"),
-    }
+    # Fleet API ограничивает один запрос периодом не более 32 дней.
+    # Разбиваем год на интервалы по 31 дню и суммируем длительность.
     url = f"{FLEET_API_URL}/v2/parks/contractors/supply-hours"
     http_session = await _get_fleet_http_session(session)
-    async with FLEET_MISC_SEMAPHORE:
-        async with http_session.get(
-            url,
-            params=params,
-            headers=_yandex_headers(park),
-            timeout=aiohttp.ClientTimeout(total=45),
-        ) as resp:
-            body = await resp.text()
-            if resp.status != 200:
-                raise RuntimeError(f"supply-hours HTTP {resp.status}: {body[:300]}")
-            data = json.loads(body)
-            return max(0, int(data.get("supply_duration_seconds") or 0))
+    total_seconds = 0
+    chunk_from = period_from
+    while chunk_from < period_to:
+        chunk_to = min(chunk_from + timedelta(days=31), period_to)
+        params = {
+            "contractor_profile_id": driver_id,
+            "period_from": chunk_from.isoformat(timespec="seconds"),
+            "period_to": chunk_to.isoformat(timespec="seconds"),
+        }
+        async with FLEET_MISC_SEMAPHORE:
+            async with http_session.get(
+                url,
+                params=params,
+                headers=_yandex_headers(park),
+                timeout=aiohttp.ClientTimeout(total=45),
+            ) as resp:
+                body = await resp.text()
+                if resp.status != 200:
+                    raise RuntimeError(f"supply-hours HTTP {resp.status}: {body[:300]}")
+                data = json.loads(body)
+                total_seconds += max(0, int(data.get("supply_duration_seconds") or 0))
+        chunk_from = chunk_to
+    return total_seconds
 
 
 async def show_courier_2026_summary(chat_id: int | str, driver: dict[str, Any]) -> None:
