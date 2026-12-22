@@ -429,6 +429,52 @@ DRIVER_STATS_TTL_SEC = 180
 DRIVER_FINES_CACHE: dict[str, dict[str, Any]] = {}
 DRIVER_FINES_TTL_SEC = 300
 
+# Долговременный кэш успешных ответов Fleet API. Хранится в DATA_DIR,
+# поэтому переживает перезапуск процесса при подключённом постоянном volume.
+FLEET_CACHE_FILE = _data_file("fleet_response_cache.json")
+_FLEET_CACHE_LOCK = asyncio.Lock()
+_INCOME_LOCKS: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+_ADJUSTMENT_LOCKS: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+_ADMIN_ORDERS_LOCK = asyncio.Lock()
+
+
+def _load_fleet_response_cache() -> None:
+    raw = _read_json(FLEET_CACHE_FILE, {})
+    if not isinstance(raw, dict):
+        return
+    income = raw.get("income", {})
+    adjustments = raw.get("adjustments", {})
+    orders = raw.get("orders", {})
+    if isinstance(income, dict):
+        for key, item in income.items():
+            if isinstance(item, dict) and isinstance(item.get("data"), dict):
+                INCOME_CACHE[str(key)] = {"ts": float(item.get("ts") or 0), "data": item["data"]}
+    if isinstance(adjustments, dict):
+        for key, item in adjustments.items():
+            if isinstance(item, dict) and isinstance(item.get("lines"), list):
+                DRIVER_FINES_CACHE[str(key)] = {"ts": float(item.get("ts") or 0), "lines": item["lines"]}
+    if isinstance(orders, dict) and isinstance(orders.get("data"), dict):
+        ADMIN_ORDERS_CACHE["ts"] = float(orders.get("ts") or 0)
+        ADMIN_ORDERS_CACHE["data"] = orders["data"]
+    logger.info(
+        "Fleet cache загружен: доходы=%s, корректировки=%s, заказы=%s",
+        len(INCOME_CACHE), len(DRIVER_FINES_CACHE), bool(ADMIN_ORDERS_CACHE.get("data")),
+    )
+
+
+def _save_fleet_response_cache() -> None:
+    try:
+        _write_json(FLEET_CACHE_FILE, {
+            "income": INCOME_CACHE,
+            "adjustments": DRIVER_FINES_CACHE,
+            "orders": ADMIN_ORDERS_CACHE,
+        })
+    except Exception:
+        logger.exception("Не удалось сохранить Fleet response cache")
+
+
+_load_fleet_response_cache()
+
 # Ограничиваем параллельные запросы к Fleet API при массовом использовании.
 FLEET_REQUEST_CONCURRENCY = max(1, min(8, int(os.getenv("FLEET_REQUEST_CONCURRENCY", "4"))))
 FLEET_REQUEST_SEMAPHORE = asyncio.Semaphore(FLEET_REQUEST_CONCURRENCY)
@@ -3300,11 +3346,25 @@ async def _get_driver_adjustments_list(
     force_refresh: bool = False,
 ) -> list[str]:
     cache_key = f"adj_v4:{park['park_id']}:{driver_id}"
-    now_mono = time.monotonic()
-    cached = DRIVER_FINES_CACHE.get(cache_key)
-    if not force_refresh and cached and (now_mono - cached["ts"]) < DRIVER_FINES_TTL_SEC:
-        return cached["lines"]
+    async with _ADJUSTMENT_LOCKS[cache_key]:
+        now_mono = time.time()
+        cached = DRIVER_FINES_CACHE.get(cache_key)
+        if not force_refresh and cached and (now_mono - cached["ts"]) < DRIVER_FINES_TTL_SEC:
+            return cached["lines"]
 
+        try:
+            return await _get_driver_adjustments_list_refresh(session, park, driver_id, cache_key)
+        except Exception:
+            if cached and isinstance(cached.get("lines"), list):
+                logger.warning("Корректировки: отдаём сохранённый кэш для driver=%s после ошибки Fleet API", driver_id)
+                return cached["lines"]
+            raise
+
+
+async def _get_driver_adjustments_list_refresh(
+    session: aiohttp.ClientSession, park: dict[str, str], driver_id: str, cache_key: str
+) -> list[str]:
+    now_mono = time.time()
     now_local = datetime.now(MSK_TZ)
     now = now_local.astimezone(timezone.utc)
     dt_from = now_local.replace(day=1, hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
@@ -3383,6 +3443,7 @@ async def _get_driver_adjustments_list(
             lines.append(f"Корректировка за {violation}, дата: {dt_str}, сумма: {rub_val} ₽.")
 
     DRIVER_FINES_CACHE[cache_key] = {"ts": now_mono, "lines": lines[:20]}
+    _save_fleet_response_cache()
     return lines[:20]
 
 
@@ -4729,11 +4790,24 @@ async def _get_driver_income(
     force_refresh: bool = False,
 ) -> dict[str, Any]:
     cache_key = f"{park['park_id']}:{driver_id}"
-    cached = INCOME_CACHE.get(cache_key)
-    now_mono = time.monotonic()
-    if not force_refresh and cached and (now_mono - cached["ts"]) < INCOME_TTL_SEC:
-        return cached["data"]
+    async with _INCOME_LOCKS[cache_key]:
+        cached = INCOME_CACHE.get(cache_key)
+        now_mono = time.time()
+        if not force_refresh and cached and (now_mono - cached["ts"]) < INCOME_TTL_SEC:
+            return cached["data"]
+        try:
+            return await _get_driver_income_refresh(session, park, driver_id, cache_key)
+        except Exception:
+            if cached and isinstance(cached.get("data"), dict):
+                logger.warning("Доход: отдаём сохранённый кэш для driver=%s после ошибки Fleet API", driver_id)
+                return cached["data"]
+            raise
 
+
+async def _get_driver_income_refresh(
+    session: aiohttp.ClientSession, park: dict[str, str], driver_id: str, cache_key: str
+) -> dict[str, Any]:
+    now_mono = time.time()
     now_local = datetime.now(MSK_TZ)
     now = now_local.astimezone(timezone.utc)
     day_start = now_local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
@@ -4795,6 +4869,7 @@ async def _get_driver_income(
         "best_weekday": best_weekday,
     }
     INCOME_CACHE[cache_key] = {"ts": now_mono, "data": data}
+    _save_fleet_response_cache()
     return data
 
 
