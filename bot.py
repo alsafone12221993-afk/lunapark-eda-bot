@@ -431,6 +431,8 @@ DRIVER_FINES_TTL_SEC = 300
 # Сырые транзакции для дохода и корректировок. Ключ — парк + профиль курьера.
 DRIVER_TRANSACTIONS_CACHE: dict[str, dict[str, Any]] = {}
 PARK_TRANSACTIONS_CACHE: dict[str, dict[str, Any]] = {}
+PARK_ORDERS_CACHE: dict[str, dict[str, Any]] = {}
+_PARK_ORDERS_LOCKS: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 TRANSACTION_CACHE_TTL_SEC = 300
 _PARK_TRANSACTION_LOCKS: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 _TRANSACTION_LOCKS: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -453,6 +455,16 @@ def _load_fleet_response_cache() -> None:
     orders = raw.get("orders", {})
     transactions = raw.get("transactions", {})
     park_transactions = raw.get("park_transactions", {})
+    park_orders = raw.get("park_orders", {})
+    if isinstance(park_orders, dict):
+        for key, item in park_orders.items():
+            if isinstance(item, dict) and isinstance(item.get("items"), list):
+                PARK_ORDERS_CACHE[str(key)] = {
+                    "day": str(item.get("day") or ""),
+                    "updated_at": float(item.get("updated_at") or 0),
+                    "last_full_sync": float(item.get("last_full_sync") or 0),
+                    "items": [x for x in item["items"] if isinstance(x, dict)],
+                }
     if isinstance(park_transactions, dict):
         for key, item in park_transactions.items():
             if isinstance(item, dict) and isinstance(item.get("items"), list):
@@ -496,6 +508,7 @@ def _save_fleet_response_cache() -> None:
             "orders": ADMIN_ORDERS_CACHE,
             "transactions": DRIVER_TRANSACTIONS_CACHE,
             "park_transactions": PARK_TRANSACTIONS_CACHE,
+            "park_orders": PARK_ORDERS_CACHE,
         })
     except Exception:
         logger.exception("Не удалось сохранить Fleet response cache")
@@ -4434,6 +4447,70 @@ def _extract_order_local_date(order: dict[str, Any]) -> str | None:
         return None
 
 
+async def _get_cached_park_orders_today(
+    session: aiohttp.ClientSession,
+    park: dict[str, str],
+    cutoff: datetime,
+    now: datetime,
+) -> list[dict[str, Any]]:
+    """Первичная загрузка заказов за день, затем короткое окно с периодической сверкой."""
+    park_id = str(park["park_id"])
+    day_key = cutoff.astimezone(MSK_TZ).strftime("%Y-%m-%d")
+    async with _PARK_ORDERS_LOCKS[park_id]:
+        cached = PARK_ORDERS_CACHE.get(park_id)
+        now_ts = time.time()
+        if (
+            isinstance(cached, dict)
+            and cached.get("day") == day_key
+            and now_ts - float(cached.get("updated_at") or 0) < 300
+            and isinstance(cached.get("items"), list)
+        ):
+            return [x for x in cached["items"] if isinstance(x, dict)]
+
+        existing = (
+            [x for x in cached.get("items", []) if isinstance(x, dict)]
+            if isinstance(cached, dict) and cached.get("day") == day_key else []
+        )
+        last_full_sync = float(cached.get("last_full_sync") or 0) if isinstance(cached, dict) else 0
+        full_sync_due = not existing or not last_full_sync or now_ts - last_full_sync >= 21600
+        # Между полными сверками запрашиваем только последние 30 минут с перекрытием.
+        dt_from = cutoff if full_sync_due else max(cutoff, now - timedelta(minutes=30))
+        fresh = await _fetch_park_orders_window(
+            session, park, dt_from, now, date_field="ended_at", completed_only=True
+        )
+        merged: dict[str, dict[str, Any]] = {}
+        for order in (existing if not full_sync_due else []) + fresh:
+            order_id = str(order.get("id") or "").strip()
+            if not order_id:
+                order_id = "hash:" + hashlib.sha256(
+                    json.dumps(order, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+                ).hexdigest()
+            ended = order.get("ended_at") or order.get("completed_at")
+            if ended:
+                try:
+                    ended_dt = datetime.fromisoformat(str(ended).replace("Z", "+00:00"))
+                    if ended_dt.tzinfo is None:
+                        ended_dt = ended_dt.replace(tzinfo=timezone.utc)
+                    if ended_dt.astimezone(MSK_TZ) < cutoff.astimezone(MSK_TZ):
+                        continue
+                except Exception:
+                    pass
+            merged[order_id] = order
+        items = list(merged.values())
+        PARK_ORDERS_CACHE[park_id] = {
+            "day": day_key,
+            "updated_at": now_ts,
+            "last_full_sync": now_ts if full_sync_due else last_full_sync,
+            "items": items,
+        }
+        _save_fleet_response_cache()
+        logger.info(
+            "Fleet park orders cache: park=%s day=%s refreshed=%s total=%s full_sync=%s",
+            park_id, day_key, len(fresh), len(items), full_sync_due,
+        )
+        return items
+
+
 async def build_orders_admin_text(force_refresh: bool = False) -> str:
     async with _ADMIN_ORDERS_LOCK:
         return await _build_orders_admin_text_impl(force_refresh=force_refresh)
@@ -4455,8 +4532,8 @@ async def _build_orders_admin_text_impl(force_refresh: bool = False) -> str:
         async with aiohttp.ClientSession() as session:
             for park in PARKS_CONFIG:
                 try:
-                    orders = await _fetch_park_orders_window(
-                        session, park, cutoff, now, date_field="ended_at", completed_only=True
+                    orders = await _get_cached_park_orders_today(
+                        session, park, cutoff, now
                     )
                     parks_ok += 1
                     seen_ids: set[str] = set()
