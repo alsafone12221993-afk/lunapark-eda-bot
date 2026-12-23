@@ -9231,6 +9231,12 @@ async def handle_miniapp_stats(request: web.Request) -> web.Response:
 
         if stats.get("monthly") or income.get("monthly_totals"):
             _store_monthly_courier_summaries(park, driver, stats, income)
+            await _persist_courier_snapshot_to_postgres(
+                park,
+                driver,
+                telegram_id=chat_id,
+                last_seen_at=_fleet_parse_iso(get_user_record(chat_id).get("last_seen_at")),
+            )
 
         raw_periods = stats.get("periods") if isinstance(stats.get("periods"), dict) else {}
         periods: dict[str, dict[str, Any]] = {}
@@ -9317,26 +9323,60 @@ async def handle_miniapp_monthly_history(request: web.Request) -> web.Response:
         _chat_id, _telegram_user, _user_record, driver, park, _session, _request_payload = await _miniapp_context(request)
         prefix = f"{park['park_id']}:{driver['id']}:"
         records: list[dict[str, Any]] = []
-        for key, item in MONTHLY_COURIER_SUMMARIES.items():
-            if not key.startswith(prefix) or not isinstance(item, dict):
-                continue
-            records.append({
-                "month": str(item.get("month") or key.rsplit(":", 1)[-1]),
-                "orders": item.get("orders"),
-                "earned_rub": item.get("earned_rub"),
-                "order_amount_rub": item.get("order_amount_rub"),
-                "distance_km": item.get("distance_km"),
-                "distance_verb": item.get("distance_verb") or _courier_distance_verb(str(item.get("transport_type") or "")),
-                "transport_type": item.get("transport_type") or "Курьер",
-                "distance_missing_orders": item.get("distance_missing_orders"),
-                "distance_estimated_orders": item.get("distance_estimated_orders"),
-                "orders_collected": bool(item.get("orders_collected")),
-                "income_collected": bool(item.get("income_collected")),
-                "orders_stale": bool(item.get("orders_stale")),
-                "income_stale": bool(item.get("income_stale")),
-                "updated_at": item.get("updated_at"),
-            })
-        records.sort(key=lambda item: item["month"], reverse=True)
+
+        if _POSTGRES_POOL is not None:
+            rows = await _POSTGRES_POOL.fetch(
+                """
+                SELECT month, orders_count, earned_rub, order_amount_rub, distance_km,
+                       distance_verb, transport_type, distance_missing_orders,
+                       distance_estimated_orders, orders_collected, income_collected,
+                       orders_stale, income_stale, updated_at
+                FROM fleet_courier_monthly_summaries
+                WHERE park_id=$1 AND driver_id=$2
+                ORDER BY month DESC
+                LIMIT 24
+                """,
+                str(park["park_id"]), str(driver["id"]),
+            )
+            for item in rows:
+                records.append({
+                    "month": str(item["month"]),
+                    "orders": int(item["orders_count"]) if item["orders_count"] is not None else None,
+                    "earned_rub": float(item["earned_rub"]) if item["earned_rub"] is not None else None,
+                    "order_amount_rub": float(item["order_amount_rub"]) if item["order_amount_rub"] is not None else None,
+                    "distance_km": float(item["distance_km"]) if item["distance_km"] is not None else None,
+                    "distance_verb": item["distance_verb"] or _courier_distance_verb(str(item["transport_type"] or "")),
+                    "transport_type": item["transport_type"] or "Курьер",
+                    "distance_missing_orders": item["distance_missing_orders"],
+                    "distance_estimated_orders": item["distance_estimated_orders"],
+                    "orders_collected": bool(item["orders_collected"]),
+                    "income_collected": bool(item["income_collected"]),
+                    "orders_stale": bool(item["orders_stale"]),
+                    "income_stale": bool(item["income_stale"]),
+                    "updated_at": item["updated_at"].isoformat() if item["updated_at"] else None,
+                })
+        else:
+            for key, item in MONTHLY_COURIER_SUMMARIES.items():
+                if not key.startswith(prefix) or not isinstance(item, dict):
+                    continue
+                records.append({
+                    "month": str(item.get("month") or key.rsplit(":", 1)[-1]),
+                    "orders": item.get("orders"),
+                    "earned_rub": item.get("earned_rub"),
+                    "order_amount_rub": item.get("order_amount_rub"),
+                    "distance_km": item.get("distance_km"),
+                    "distance_verb": item.get("distance_verb") or _courier_distance_verb(str(item.get("transport_type") or "")),
+                    "transport_type": item.get("transport_type") or "Курьер",
+                    "distance_missing_orders": item.get("distance_missing_orders"),
+                    "distance_estimated_orders": item.get("distance_estimated_orders"),
+                    "orders_collected": bool(item.get("orders_collected")),
+                    "income_collected": bool(item.get("income_collected")),
+                    "orders_stale": bool(item.get("orders_stale")),
+                    "income_stale": bool(item.get("income_stale")),
+                    "updated_at": item.get("updated_at"),
+                })
+            records.sort(key=lambda item: item["month"], reverse=True)
+
         return web.json_response(
             {"ok": True, "months": records[:24]},
             headers={"Cache-Control": "no-store"},
