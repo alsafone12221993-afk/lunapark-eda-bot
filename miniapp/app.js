@@ -206,12 +206,12 @@
       '<section class="section"><div class="section-head"><h2>Доход</h2><button class="section-link" data-tab="stats">Подробнее →</button></div>' +
       '<div class="earnings-grid">' +
       '<div class="earning-card"><div class="earning-label">Сегодня</div><div class="earning-value">' + escapeHtml(money(inc.today)) + '</div><div class="earning-caption">по операциям</div></div>' +
-      '<div class="earning-card"><div class="earning-label">7 дней</div><div class="earning-value">' + escapeHtml(money(inc.week)) + '</div><div class="earning-caption">с начала недели</div></div>' +
-      '<div class="earning-card"><div class="earning-label">30 дней</div><div class="earning-value">' + escapeHtml(money(inc.month)) + '</div><div class="earning-caption">последний месяц</div></div>' +
+      '<div class="earning-card"><div class="earning-label">С начала недели</div><div class="earning-value">' + escapeHtml(money(inc.week)) + '</div><div class="earning-caption">с понедельника</div></div>' +
+      '<div class="earning-card"><div class="earning-label">С начала месяца</div><div class="earning-value">' + escapeHtml(money(inc.month)) + '</div><div class="earning-caption">с 1-го числа</div></div>' +
       '</div></section>' +
       '<section class="section"><div class="section-head"><h2>Заказы за 7 дней</h2><button class="section-link" data-tab="stats">Вся статистика →</button></div>' +
       '<div class="metric-grid">' + metric("Выполнено заказов", number(week.orders), "за последние 7 дней") +
-      metric("Расстояние", number(week.km, 1) + " км", week.km_missing > 0 ? "не по всем заказам" : "по данным маршрутов") + '</div></section>' +
+      metric("Расстояние", number(week.km, 1) + " км", !stats.ok ? "временно нет данных" : (week.km_missing > 0 ? "не по всем заказам" : "по данным маршрутов")) + '</div></section>' +
       bonusHtml +
       '<section class="section"><div class="section-head"><h2>Быстрый доступ</h2></div><div class="quick-grid">' +
       '<button class="quick-card" data-action="adjustments"><span class="quick-icon">⚖️</span><span class="quick-title">Корректировки</span></button>' +
