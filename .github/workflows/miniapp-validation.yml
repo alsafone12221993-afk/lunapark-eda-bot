@@ -34,6 +34,7 @@ jobs:
           test -s miniapp/app.js
           grep -q 'handle_miniapp_bootstrap' bot.py
           grep -q 'handle_miniapp_stats' bot.py
+          grep -q 'handle_miniapp_monthly_history' bot.py
           grep -q 'handle_miniapp_ask' bot.py
           grep -q 'Открой личный кабинет: здесь твой баланс' bot.py
           grep -q 'Открыть личный кабинет' bot.py
@@ -41,8 +42,13 @@ jobs:
           grep -q 'cabinet_back_start' bot.py
           grep -q '_fetch_driver_profile_by_id' bot.py
           grep -q '/v2/parks/driver-profiles/transactions/list' bot.py
-          grep -q 'MINIAPP_DRIVER_PROFILE_CACHE' bot.py
+          grep -q 'DRIVER_MONTH_ORDERS_CACHE' bot.py
+          grep -q 'MONTHLY_COURIER_SUMMARIES' bot.py
+          grep -q '/v2/parks/orders/list' bot.py
+          grep -q 'eats_courier_type' bot.py
           grep -q 'void loadStats(false)' miniapp/app.js
+          grep -q '5 \* 60 \* 1000' miniapp/app.js
+          grep -q 'refreshOpenCabinet' miniapp/app.js
           grep -q 'tg.BackButton.onClick' miniapp/app.js
           grep -q 'data-action="back"' miniapp/app.js
           grep -q 'Instrument Serif' miniapp/app.css
