@@ -7956,27 +7956,110 @@ async def handle_miniapp_js(request: web.Request) -> web.Response:
 
 
 async def handle_miniapp_bootstrap(request: web.Request) -> web.Response:
+    logger.info("Mini App bootstrap: запрос получен")
     try:
         chat_id, telegram_user, user_record, driver, park, session, _request_payload = await _miniapp_context(request)
-        del telegram_user, user_record
+        del telegram_user, user_record, park, session
 
-        income_result, stats_result = await asyncio.gather(
-            _get_driver_income(session, park, str(driver["id"]), force_refresh=False),
+        latest_user_record = get_user_record(chat_id)
+        profile_name = str(driver.get("full_name") or "Курьер").strip()
+        work_status_raw = str(driver.get("work_status") or "").strip()
+        work_status_map = {
+            "working": "Работает",
+            "not_working": "Не на линии",
+            "fired": "Профиль закрыт",
+            "blocked": "Заблокирован",
+            "unknown": "Не указан",
+        }
+        digits = re.sub(r"\\D", "", str(driver.get("phone") or latest_user_record.get("phone") or ""))
+        phone_masked = ("••• •• •• " + digits[-4:]) if len(digits) >= 4 else "Не указан"
+
+        payload = {
+            "ok": True,
+            "profile": {
+                "name": profile_name,
+                "first_name": _short_first_name(profile_name),
+                "park_name": str(driver.get("park_name") or "Лунапарк"),
+                "city": str(driver.get("city") or "—"),
+                "vehicle": str(driver.get("category") or driver.get("transport_hint") or "—"),
+                "status": work_status_map.get(work_status_raw.lower(), work_status_raw or "Не указан"),
+                "phone_masked": phone_masked,
+                "balance": round(_safe_float(driver.get("balance")), 2),
+            },
+            "income": {"today": None, "week": None, "prev_week": None, "month": None, "stale": False},
+            "stats": {"ok": False, "periods": _empty_periods()},
+            "bonus": {
+                "visible": False,
+                "goal_orders": GOAL_ORDERS,
+                "goal_days": GOAL_DAYS,
+                "reward": GOAL_BONUS,
+                "done": None,
+                "left": None,
+                "days_left": None,
+                "status_text": "",
+            },
+            "links": {
+                "support": SUPPORT_CHAT_URL,
+                "courier_chat": LUNAPARK_CHAT_URL,
+                "thermobox": THERMOBOX_URL,
+                "connect": CONNECT_PROFILE_URL,
+                "study": LUNAPARK_STUDY_URL,
+                "support_phone_raw": re.sub(r"\\D", "", SUPPORT_PHONE_DISPLAY),
+            },
+            "data_stale": False,
+            "warnings": [],
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        logger.info("Mini App bootstrap: профиль подготовлен driver=%s", driver.get("id"))
+        return web.json_response(payload, headers={"Cache-Control": "no-store"})
+    except MiniAppRequestError as exc:
+        logger.warning("Mini App bootstrap: отказ code=%s status=%s", exc.code, exc.status)
+        return _miniapp_error_response(exc)
+    except Exception:
+        logger.exception("Mini App bootstrap: непредвиденная ошибка")
+        return web.json_response(
+            {
+                "ok": False,
+                "error": "temporarily_unavailable",
+                "message": "Не удалось загрузить кабинет. Попробуй обновить приложение чуть позже.",
+            },
+            status=503,
+            headers={"Cache-Control": "no-store"},
+        )
+
+
+async def handle_miniapp_stats(request: web.Request) -> web.Response:
+    logger.info("Mini App stats: запрос получен")
+    try:
+        chat_id, _telegram_user, _user_record, driver, park, session, _request_payload = await _miniapp_context(request)
+        driver_id = str(driver["id"])
+
+        income_task = asyncio.create_task(
+            _get_driver_income(session, park, driver_id, force_refresh=False)
+        )
+        stats_task = asyncio.create_task(
             _get_driver_orders_stats(
                 session,
                 park,
-                str(driver["id"]),
+                driver_id,
                 goal_start_dt=get_goal_start_dt(chat_id),
                 force_refresh=False,
-            ),
-            return_exceptions=True,
+            )
         )
+        done, pending = await asyncio.wait({income_task, stats_task}, timeout=22)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+        income_result: Any = income_task.result() if income_task in done else TimeoutError("income_timeout")
+        stats_result: Any = stats_task.result() if stats_task in done else TimeoutError("stats_timeout")
 
         warnings: list[str] = []
         if isinstance(income_result, BaseException):
             logger.warning(
-                "Mini App: доход временно недоступен для driver=%s: %s",
-                driver.get("id"), type(income_result).__name__,
+                "Mini App stats: доход временно недоступен driver=%s reason=%s",
+                driver_id, type(income_result).__name__,
             )
             income: dict[str, Any] = {}
             warnings.append("income_unavailable")
@@ -7985,8 +8068,8 @@ async def handle_miniapp_bootstrap(request: web.Request) -> web.Response:
 
         if isinstance(stats_result, BaseException):
             logger.warning(
-                "Mini App: статистика временно недоступна для driver=%s: %s",
-                driver.get("id"), type(stats_result).__name__,
+                "Mini App stats: статистика временно недоступна driver=%s reason=%s",
+                driver_id, type(stats_result).__name__,
             )
             stats: dict[str, Any] = {}
             warnings.append("stats_unavailable")
@@ -8029,30 +8112,8 @@ async def handle_miniapp_bootstrap(request: web.Request) -> web.Response:
         else:
             bonus_status = "Срок выполнения цели завершён."
 
-        work_status_raw = str(driver.get("work_status") or "").strip()
-        work_status_map = {
-            "working": "Работает",
-            "not_working": "Не на линии",
-            "fired": "Профиль закрыт",
-            "blocked": "Заблокирован",
-            "unknown": "Не указан",
-        }
-        digits = re.sub(r"\D", "", str(driver.get("phone") or latest_user_record.get("phone") or ""))
-        phone_masked = ("••• •• •• " + digits[-4:]) if len(digits) >= 4 else "Не указан"
-        profile_name = str(driver.get("full_name") or "Курьер").strip()
-
         payload = {
             "ok": True,
-            "profile": {
-                "name": profile_name,
-                "first_name": _short_first_name(profile_name),
-                "park_name": str(driver.get("park_name") or "Лунапарк"),
-                "city": str(driver.get("city") or "—"),
-                "vehicle": str(driver.get("category") or driver.get("transport_hint") or "—"),
-                "status": work_status_map.get(work_status_raw.lower(), work_status_raw or "Не указан"),
-                "phone_masked": phone_masked,
-                "balance": round(_safe_float(driver.get("balance")), 2),
-            },
             "income": {
                 "today": round(_safe_float(income.get("today")), 2) if income else None,
                 "week": round(_safe_float(income.get("week")), 2) if income else None,
@@ -8076,28 +8137,21 @@ async def handle_miniapp_bootstrap(request: web.Request) -> web.Response:
                 "days_left": days_left,
                 "status_text": bonus_status,
             },
-            "links": {
-                "support": SUPPORT_CHAT_URL,
-                "courier_chat": LUNAPARK_CHAT_URL,
-                "thermobox": THERMOBOX_URL,
-                "connect": CONNECT_PROFILE_URL,
-                "study": LUNAPARK_STUDY_URL,
-                "support_phone_raw": re.sub(r"\D", "", SUPPORT_PHONE_DISPLAY),
-            },
-            "data_stale": bool(income.get("stale")),
             "warnings": warnings,
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
+        logger.info("Mini App stats: ответ подготовлен driver=%s warnings=%s", driver_id, warnings)
         return web.json_response(payload, headers={"Cache-Control": "no-store"})
     except MiniAppRequestError as exc:
+        logger.warning("Mini App stats: отказ code=%s status=%s", exc.code, exc.status)
         return _miniapp_error_response(exc)
     except Exception:
-        logger.exception("Mini App bootstrap: непредвиденная ошибка")
+        logger.exception("Mini App stats: непредвиденная ошибка")
         return web.json_response(
             {
                 "ok": False,
                 "error": "temporarily_unavailable",
-                "message": "Не удалось загрузить кабинет. Попробуй обновить приложение чуть позже.",
+                "message": "Не удалось загрузить статистику. Попробуй ещё раз позже.",
             },
             status=503,
             headers={"Cache-Control": "no-store"},
@@ -8322,6 +8376,7 @@ def create_app() -> web.Application:
     app.router.add_get("/miniapp/app.css", handle_miniapp_css)
     app.router.add_get("/miniapp/app.js", handle_miniapp_js)
     app.router.add_post("/api/miniapp/bootstrap", handle_miniapp_bootstrap)
+    app.router.add_post("/api/miniapp/stats", handle_miniapp_stats)
     app.router.add_post("/api/miniapp/adjustments", handle_miniapp_adjustments)
     app.router.add_post("/api/miniapp/ask", handle_miniapp_ask)
     app.router.add_get("/health", handle_health)
