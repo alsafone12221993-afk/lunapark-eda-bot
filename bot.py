@@ -8554,6 +8554,9 @@ async def handle_miniapp_stats(request: web.Request) -> web.Response:
             if not stats.get("ok"):
                 warnings.append("stats_unavailable")
 
+        if stats.get("ok") and stats.get("monthly"):
+            _store_monthly_courier_summaries(park, driver, stats, income)
+
         raw_periods = stats.get("periods") if isinstance(stats.get("periods"), dict) else {}
         periods: dict[str, dict[str, Any]] = {}
         for key in ("day", "week", "month"):
@@ -8628,6 +8631,50 @@ async def handle_miniapp_stats(request: web.Request) -> web.Response:
                 "ok": False,
                 "error": "temporarily_unavailable",
                 "message": "Не удалось загрузить статистику. Попробуй ещё раз позже.",
+            },
+            status=503,
+            headers={"Cache-Control": "no-store"},
+        )
+
+
+async def handle_miniapp_monthly_history(request: web.Request) -> web.Response:
+    try:
+        _chat_id, _telegram_user, _user_record, driver, park, _session, _request_payload = await _miniapp_context(request)
+        prefix = f"{park['park_id']}:{driver['id']}:"
+        records: list[dict[str, Any]] = []
+        for key, item in MONTHLY_COURIER_SUMMARIES.items():
+            if not key.startswith(prefix) or not isinstance(item, dict):
+                continue
+            records.append({
+                "month": str(item.get("month") or key.rsplit(":", 1)[-1]),
+                "orders": item.get("orders"),
+                "earned_rub": item.get("earned_rub"),
+                "order_amount_rub": item.get("order_amount_rub"),
+                "distance_km": item.get("distance_km"),
+                "distance_verb": item.get("distance_verb") or _courier_distance_verb(str(item.get("transport_type") or "")),
+                "transport_type": item.get("transport_type") or "Курьер",
+                "distance_missing_orders": item.get("distance_missing_orders"),
+                "distance_estimated_orders": item.get("distance_estimated_orders"),
+                "orders_collected": bool(item.get("orders_collected")),
+                "income_collected": bool(item.get("income_collected")),
+                "orders_stale": bool(item.get("orders_stale")),
+                "income_stale": bool(item.get("income_stale")),
+                "updated_at": item.get("updated_at"),
+            })
+        records.sort(key=lambda item: item["month"], reverse=True)
+        return web.json_response(
+            {"ok": True, "months": records[:24]},
+            headers={"Cache-Control": "no-store"},
+        )
+    except MiniAppRequestError as exc:
+        return _miniapp_error_response(exc)
+    except Exception:
+        logger.exception("Mini App monthly history: непредвиденная ошибка")
+        return web.json_response(
+            {
+                "ok": False,
+                "error": "temporarily_unavailable",
+                "message": "Не удалось получить сохранённые итоги по месяцам.",
             },
             status=503,
             headers={"Cache-Control": "no-store"},
@@ -8860,6 +8907,7 @@ def create_app() -> web.Application:
     app.router.add_get("/miniapp/app.js", handle_miniapp_js)
     app.router.add_post("/api/miniapp/bootstrap", handle_miniapp_bootstrap)
     app.router.add_post("/api/miniapp/stats", handle_miniapp_stats)
+    app.router.add_post("/api/miniapp/monthly-history", handle_miniapp_monthly_history)
     app.router.add_post("/api/miniapp/adjustments", handle_miniapp_adjustments)
     app.router.add_post("/api/miniapp/ask", handle_miniapp_ask)
     app.router.add_get("/health", handle_health)
