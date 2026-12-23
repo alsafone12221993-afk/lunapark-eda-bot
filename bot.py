@@ -8246,9 +8246,20 @@ async def handle_miniapp_stats(request: web.Request) -> web.Response:
 async def handle_miniapp_adjustments(request: web.Request) -> web.Response:
     try:
         _chat_id, _telegram_user, _user_record, driver, park, session, _request_payload = await _miniapp_context(request)
-        items = await _get_driver_adjustments_list(
-            session, park, str(driver["id"]), force_refresh=False
-        )
+        try:
+            items = await asyncio.wait_for(
+                _get_driver_adjustments_list(
+                    session, park, str(driver["id"]), force_refresh=False
+                ),
+                timeout=18,
+            )
+        except asyncio.TimeoutError:
+            logger.warning("Mini App adjustments: timeout driver=%s", driver.get("id"))
+            raise MiniAppRequestError(
+                503,
+                "adjustments_timeout",
+                "Корректировки загружаются слишком долго. Попробуй ещё раз чуть позже.",
+            )
         return web.json_response(
             {"ok": True, "items": items},
             headers={"Cache-Control": "no-store"},
