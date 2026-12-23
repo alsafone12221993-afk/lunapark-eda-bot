@@ -598,7 +598,9 @@ FLEET_METRICS_LOCK = asyncio.Lock()
 FLEET_CIRCUIT_FAILURE_THRESHOLD = max(3, int(os.getenv("FLEET_CIRCUIT_FAILURE_THRESHOLD", "5")))
 FLEET_CIRCUIT_COOLDOWN_SEC = max(15, int(os.getenv("FLEET_CIRCUIT_COOLDOWN_SEC", "45")))
 FLEET_CIRCUIT_MAX_COOLDOWN_SEC = max(60, int(os.getenv("FLEET_CIRCUIT_MAX_COOLDOWN_SEC", "300")))
+FLEET_CIRCUIT_ALERT_COOLDOWN_SEC = max(300, int(os.getenv("FLEET_CIRCUIT_ALERT_COOLDOWN_SEC", "900")))
 FLEET_CIRCUIT_STATE: dict[str, dict[str, Any]] = {}
+FLEET_CIRCUIT_LAST_ALERT: dict[str, float] = {}
 
 # PostgreSQL хранит долговременный снимок Fleet-кэша. JSON-файл остаётся
 # резервной копией и механизмом миграции существующих данных.
@@ -1038,7 +1040,8 @@ async def _finish_fleet_sync_job(job: dict[str, Any], success: bool, error: str 
                     WHERE park_id = $1 AND driver_id = $2
                     """,
                     park_id, driver_id,
-                    FLEET_SYNC_ACTIVE_INTERVAL_SEC, FLEET_SYNC_IDLE_INTERVAL_SEC,
+                    int(FLEET_SYNC_ACTIVE_INTERVAL_SEC * random.uniform(0.9, 1.1)),
+                    int(FLEET_SYNC_IDLE_INTERVAL_SEC * random.uniform(0.9, 1.1)),
                 )
             else:
                 current_fail_count = await conn.fetchval(
@@ -1069,7 +1072,7 @@ async def _finish_fleet_sync_job(job: dict[str, Any], success: bool, error: str 
         last_seen = _fleet_parse_iso(state.get("last_seen_at"))
         recent = bool(last_seen and (datetime.now(timezone.utc) - last_seen).total_seconds() <= 7200)
         interval = FLEET_SYNC_ACTIVE_INTERVAL_SEC if recent or str(state.get("work_status") or "").lower() in ("working", "работает") else FLEET_SYNC_IDLE_INTERVAL_SEC
-        state["next_sync_at"] = time.time() + interval
+        state["next_sync_at"] = time.time() + int(interval * random.uniform(0.9, 1.1))
     else:
         fail_count = int(state.get("fail_count") or 0) + 1
         delay = min(6 * 3600, 300 * (2 ** min(fail_count - 1, 6))) + random.uniform(0, 60)
@@ -4046,6 +4049,29 @@ def _fleet_circuit_failure(group: str, reason: str) -> None:
         "Fleet circuit OPEN: group=%s cooldown_sec=%s failures=%s reason=%s",
         group, cooldown, failures, reason,
     )
+    now_wall = time.time()
+    if now_wall - FLEET_CIRCUIT_LAST_ALERT.get(group, 0.0) >= FLEET_CIRCUIT_ALERT_COOLDOWN_SEC:
+        FLEET_CIRCUIT_LAST_ALERT[group] = now_wall
+        try:
+            asyncio.get_running_loop().create_task(_notify_fleet_circuit_open(group, cooldown, reason))
+        except RuntimeError:
+            pass
+
+
+async def _notify_fleet_circuit_open(group: str, cooldown: int, reason: str) -> None:
+    if not TELEGRAM_BOT_TOKEN or WAZZUP_ENABLED or not SUPERADMIN_ID:
+        return
+    try:
+        await tg_send_text(
+            SUPERADMIN_ID,
+            "⚠️ Fleet API временно нестабилен.\n\n"
+            f"Группа запросов: {group}\n"
+            f"Пауза защитного механизма: {cooldown} сек.\n"
+            f"Причина: {reason[:160]}\n\n"
+            "Бот сохранит последние данные и автоматически повторит синхронизацию.",
+        )
+    except Exception:
+        logger.exception("Не удалось отправить администратору уведомление о Circuit Breaker")
 
 
 async def _fleet_retry_sleep(delay: float, attempt: int) -> None:
