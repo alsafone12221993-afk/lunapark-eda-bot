@@ -10075,10 +10075,12 @@ async def _sync_one_registered_courier(job: dict[str, Any]) -> dict[str, Any]:
 
     income = income_result if isinstance(income_result, dict) else {}
     stats = stats_result if isinstance(stats_result, dict) else {}
-    income_ok = bool(income)
-    stats_ok = bool(stats.get("ok"))
+    income_available = bool(income)
+    stats_available = bool(stats.get("ok"))
+    income_ok = income_available and not bool(income.get("stale"))
+    stats_ok = stats_available and not bool(stats.get("stale"))
 
-    if not income_ok and not stats_ok:
+    if not income_available and not stats_available:
         reasons = []
         if income_task not in done:
             reasons.append("income_timeout")
@@ -10089,6 +10091,9 @@ async def _sync_one_registered_courier(job: dict[str, Any]) -> dict[str, Any]:
         elif stats_task.exception():
             reasons.append(type(stats_task.exception()).__name__)
         raise RuntimeError("both courier data sources failed: " + ",".join(reasons or ["empty_response"]))
+
+    if not income_ok and not stats_ok:
+        raise RuntimeError("no fresh Fleet snapshot available; saved stale data will remain visible")
 
     if stats.get("monthly") or income.get("monthly_totals"):
         _store_monthly_courier_summaries(park, driver, stats, income)
