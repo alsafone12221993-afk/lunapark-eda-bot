@@ -6955,7 +6955,9 @@ async def should_show_bonus_button(chat_id: int | str, driver: dict[str, Any] | 
     rec = get_user_record(chat_id)
     if rec.get("bonus_completed"):
         return False
-    if not driver:
+    if not driver or driver.get("skip_live_bonus_check") or driver.get("data_stale"):
+        # The cabinet must remain available when Fleet API is temporarily unreachable.
+        # A stale profile is sufficient to display the navigation and existing bonus state.
         return True
     try:
         park = get_park_by_id(driver["park_id"])
@@ -7617,7 +7619,7 @@ def schedule_courier_data_warmup(chat_id: int | str, driver: dict[str, Any]) -> 
 
 async def get_saved_profile_or_redirect(chat_id: int | str) -> dict[str, Any] | None:
     rec = get_user_record(chat_id)
-    phone = str(rec.get("phone") or "").strip()
+    phone = normalize_phone(str(rec.get("phone") or ""))
     if not phone:
         set_user_state(chat_id, "courier_auth_phone", {})
         await send_ephemeral_text(
@@ -7637,15 +7639,102 @@ async def get_saved_profile_or_redirect(chat_id: int | str) -> dict[str, Any] | 
         )
         return None
 
+    # A verified user already has stable park_id + driver_id. Do not download
+    # the entire park roster just to open the cabinet; use the saved per-driver
+    # snapshot first, then the local roster cache, then a minimal safe fallback.
+    saved_driver_id = str(rec.get("driver_id") or "").strip()
+    saved_park_id = str(rec.get("park_id") or "").strip()
+    if saved_driver_id and saved_park_id:
+        cache_key = f"{saved_park_id}:{saved_driver_id}"
+        cached_entry = MINIAPP_DRIVER_PROFILE_CACHE.get(cache_key)
+        if isinstance(cached_entry, dict) and isinstance(cached_entry.get("data"), dict):
+            cached_driver = dict(cached_entry["data"])
+            cached_phone = normalize_phone(str(cached_driver.get("phone") or phone))
+            if (
+                str(cached_driver.get("id") or saved_driver_id) == saved_driver_id
+                and cached_phone == phone
+            ):
+                cached_driver.setdefault("phone", phone)
+                cached_driver["skip_live_bonus_check"] = True
+                cache_age = max(0.0, time.time() - float(cached_entry.get("ts") or 0))
+                if cache_age > MINIAPP_DRIVER_PROFILE_TTL_SEC:
+                    cached_driver["data_stale"] = True
+                logger.info(
+                    "Already courier: opened from saved profile cache driver=%s age_sec=%s stale=%s",
+                    saved_driver_id, int(cache_age), bool(cached_driver.get("data_stale")),
+                )
+                return cached_driver
+
+        # If per-driver cache is empty, inspect the persisted full-roster cache
+        # locally. This does not require a network request to Fleet.
+        park = get_park_by_id(saved_park_id)
+        disk_all = _read_json(DRIVERS_CACHE_FILE, {})
+        disk_entry = disk_all.get(saved_park_id, {}) if isinstance(disk_all, dict) else {}
+        disk_profiles = disk_entry.get("profiles", []) if isinstance(disk_entry, dict) else []
+        mem_entry = DRIVERS_CACHE.get(saved_park_id) or {}
+        mem_profiles = mem_entry.get("data", []) if isinstance(mem_entry, dict) else []
+        candidates = mem_profiles if isinstance(mem_profiles, list) and mem_profiles else disk_profiles
+        if isinstance(candidates, list) and candidates:
+            matches = _extract_matches_in_park(park, candidates, phone)
+            selected = next(
+                (item for item in matches if str(item.get("id") or "") == saved_driver_id),
+                None,
+            )
+            if selected:
+                selected["skip_live_bonus_check"] = True
+                selected["data_stale"] = True
+                MINIAPP_DRIVER_PROFILE_CACHE[cache_key] = {
+                    "ts": time.time() - MINIAPP_DRIVER_PROFILE_TTL_SEC - 1,
+                    "data": selected,
+                }
+                _save_fleet_response_cache()
+                logger.info(
+                    "Already courier: restored saved profile from local roster cache driver=%s",
+                    saved_driver_id,
+                )
+                return selected
+
+        # The prior phone verification and saved IDs are sufficient to show the
+        # cabinet shell. Statistics refresh independently in background; opening
+        # the menu must not depend on Fleet API availability.
+        fallback_driver = {
+            "park_id": saved_park_id,
+            "park_name": park.get("name", "ЛунапаркЕда"),
+            "id": saved_driver_id,
+            "phone": phone,
+            "full_name": str(rec.get("driver_name") or rec.get("full_name") or "Курьер"),
+            "work_status": str(rec.get("work_status") or "unknown"),
+            "balance": _safe_float(rec.get("balance")),
+            "city": str(rec.get("city") or "—"),
+            "category": str(rec.get("transport_type") or rec.get("category") or "Курьер"),
+            "transport_hint": str(rec.get("transport_type") or rec.get("category") or "Курьер"),
+            "data_stale": True,
+            "skip_live_bonus_check": True,
+        }
+        logger.warning(
+            "Already courier: Fleet/cache profile unavailable; opening cabinet shell from verified binding driver=%s",
+            saved_driver_id,
+        )
+        return fallback_driver
+
+    # Legacy records without driver_id/park_id still use phone lookup, but show
+    # an immediate progress message and persist the resolved IDs for next time.
+    await send_ephemeral_text(
+        chat_id,
+        "Секунду, открываю твой кабинет и проверяю сохранённый номер профиля...",
+        reply_markup=kb_courier_phone_auth(),
+        ttl_sec=25,
+    )
     try:
         async with aiohttp.ClientSession() as session:
             profiles = await _find_all_profiles_by_phone(session, phone)
     except Exception as exc:
-        logger.warning("Не удалось проверить сохранённый профиль chat_id=%s: %s", chat_id, exc)
+        logger.warning("Не удалось проверить сохранённый профиль chat_id=%s: %s", chat_id, type(exc).__name__)
         await send_ephemeral_text(
             chat_id,
-            "⚠️ Не получилось связаться с базой парка. Твой номер уже сохранён — повторно отправлять его не нужно. Попробуй ещё раз чуть позже или нажми «❓ Помощь».",
+            "⚠️ Сейчас не удаётся связаться с базой парка. Твой номер сохранён, повторно отправлять его не нужно. Попробуй ещё раз позже или нажми «❓ Помощь».",
             reply_markup=kb_courier_cabinet(),
+            ttl_sec=30,
         )
         return None
 
@@ -7654,17 +7743,35 @@ async def get_saved_profile_or_redirect(chat_id: int | str) -> dict[str, Any] | 
             chat_id,
             "⚠️ Не удалось сейчас найти сохранённый профиль в базе парка. Номер остаётся привязанным к твоему Telegram. Повторно отправлять его не нужно. Попробуй позже или нажми «❓ Помощь». Если ты сменил номер — обратись в поддержку.",
             reply_markup=kb_courier_cabinet(),
+            ttl_sec=30,
         )
         return None
 
-    preferred_park_id = rec.get("park_id")
-    if preferred_park_id:
-        for p in profiles:
-            if p["park_id"] == preferred_park_id:
-                schedule_courier_data_warmup(chat_id, p)
-                return p
-    selected = profiles[0]
+    preferred_park_id = str(rec.get("park_id") or "")
+    selected = next(
+        (item for item in profiles if str(item.get("park_id") or "") == preferred_park_id),
+        profiles[0],
+    )
+    selected_driver_id = str(selected.get("id") or "")
+    selected_park_id = str(selected.get("park_id") or "")
+    if selected_driver_id and selected_park_id:
+        save_user_session(
+            chat_id,
+            phone=phone,
+            park_id=selected_park_id,
+            driver_id=selected_driver_id,
+        )
+        selected["skip_live_bonus_check"] = True
+        MINIAPP_DRIVER_PROFILE_CACHE[f"{selected_park_id}:{selected_driver_id}"] = {
+            "ts": time.time(),
+            "data": selected,
+        }
+        _save_fleet_response_cache()
     schedule_courier_data_warmup(chat_id, selected)
+    logger.info(
+        "Already courier: legacy phone lookup resolved driver=%s park=%s",
+        selected_driver_id, selected_park_id,
+    )
     return selected
 
 
@@ -8085,6 +8192,14 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
         return
 
     early_norm_cmd = normalize_choice_text(raw_text)
+    if early_norm_cmd in (
+        "уже курьер", "уже курьер парка", "кабинет", "мой кабинет",
+        "сменить номер", "изменить номер аккаунта",
+    ):
+        logger.info(
+            "Telegram menu command received: action=already_courier update_id=%s",
+            update.get("update_id"),
+        )
     active_courier_for_op = get_operator_active_courier(chat_id)
     current_admin_state = get_user_state(chat_id) if is_adm else {}
     current_admin_step = str(current_admin_state.get("step") or "")
@@ -8092,6 +8207,17 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
         active_courier_for_op
         and raw_text not in ("/start",)
         and not raw_text.startswith("/")
+        and early_norm_cmd not in {
+            # Navigation commands must never be forwarded into an operator's
+            # active courier conversation; they belong to this bot's own menu.
+            "подключиться", "подключиться к парку", "регистрация", "стать курьером",
+            "уже курьер", "уже курьер парка", "кабинет", "мой кабинет",
+            "сменить номер", "изменить номер аккаунта",
+            "моя статистика", "статистика", "доход в парке", "мой доход", "доход",
+            "корректировки", "бонус", "цель", "обучение", "группа обучения",
+            "чат курьеров", "чат", "термокороб", "помощь", "начало работы",
+            "справочник курьера", "меню", "в начало", "главное меню", "старт",
+        }
         and not (is_adm and (current_admin_step.startswith("admin_") or early_norm_cmd in {
             "админка", "сводка за период", "заказы", "заказы в час", "заказыв час", "период",
             "массовая рассылка", "рассылка", "пользователи бота", "аналитика пользователей", "пользователи",
@@ -8563,6 +8689,10 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
         if norm_cmd not in ("сменить номер", "изменить номер аккаунта"):
             saved_rec = get_user_record(chat_id)
             if str(saved_rec.get("phone") or "").strip():
+                logger.info(
+                    "Already courier button: handling saved Telegram binding update_id=%s",
+                    update.get("update_id"),
+                )
                 saved_driver = await get_saved_profile_or_redirect(chat_id)
                 if saved_driver:
                     await show_courier_welcome(chat_id, saved_driver)
@@ -9672,11 +9802,14 @@ async def polling_loop() -> None:
                 ) as resp:
                     data = await resp.json()
                     if data.get("ok"):
-                        for upd in data.get("result", []):
+                        updates = data.get("result", [])
+                        if updates:
+                            logger.info("Telegram polling: updates_received=%s", len(updates))
+                        for upd in updates:
                             upd_id = upd.get("update_id")
                             if isinstance(upd_id, int):
                                 offset = upd_id + 1
-                            asyncio.create_task(handle_telegram_update(upd))
+                            asyncio.create_task(_dispatch_telegram_update_safely(upd))
                     else:
                         await asyncio.sleep(3)
         except asyncio.CancelledError:
@@ -10395,6 +10528,34 @@ async def handle_health(request: web.Request) -> web.Response:
     return web.json_response({"status": "ok"})
 
 
+async def _dispatch_telegram_update_safely(update: dict[str, Any]) -> None:
+    """Logs handler crashes and gives a visible fallback for the main courier-cabinet button."""
+    try:
+        await handle_telegram_update(update)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        message = update.get("message") or update.get("edited_message") or {}
+        chat_id = (message.get("chat") or {}).get("id")
+        raw_text = str(message.get("text") or "").strip()
+        command = normalize_choice_text(raw_text)
+        logger.exception(
+            "Telegram update handler failed: update_id=%s message_id=%s error=%s",
+            update.get("update_id"), message.get("message_id"), type(exc).__name__,
+        )
+        if chat_id and command in (
+            "уже курьер", "уже курьер парка", "кабинет", "мой кабинет",
+        ):
+            try:
+                await tg_send_text(
+                    chat_id,
+                    "⚠️ Не получилось открыть кабинет из-за временной ошибки. Попробуй нажать «✅ Уже курьер» ещё раз. Повторно отправлять номер профиля не нужно.",
+                    reply_markup=kb_start_menu(is_admin=is_admin_user(chat_id, chat_id)),
+                )
+            except Exception:
+                logger.exception("Не удалось отправить сообщение об ошибке открытия кабинета")
+
+
 async def handle_tg_webhook(request: web.Request) -> web.Response:
     if TELEGRAM_WEBHOOK_SECRET:
         hdr_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
@@ -10403,7 +10564,7 @@ async def handle_tg_webhook(request: web.Request) -> web.Response:
     try:
         upd = await request.json()
         if isinstance(upd, dict):
-            asyncio.create_task(handle_telegram_update(upd))
+            asyncio.create_task(_dispatch_telegram_update_safely(upd))
     except Exception:
         pass
     return web.json_response({"ok": True})
