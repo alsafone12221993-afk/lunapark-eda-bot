@@ -187,6 +187,7 @@
       state.statsError = error;
     } finally {
       state.statsLoading = false;
+      state.lastDataRefreshAt = Date.now();
     }
     render();
   }
@@ -594,13 +595,9 @@
     state.autoRefreshing = true;
     state.autoRefreshError = null;
     try {
-      const results = await Promise.all([
-        requestApi("/api/miniapp/bootstrap"),
-        requestApi("/api/miniapp/stats")
-      ]);
-      const freshProfile = results[0];
-      const freshStats = results[1];
+      const freshProfile = await requestApi("/api/miniapp/bootstrap");
       state.data = Object.assign({}, state.data, freshProfile);
+      const freshStats = await requestApi("/api/miniapp/stats");
       state.data.income = freshStats.income || {};
       state.data.stats = freshStats.stats || {};
       state.data.bonus = freshStats.bonus || {};
