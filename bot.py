@@ -7841,7 +7841,7 @@ def _validate_miniapp_init_data(raw_init_data: str) -> dict[str, Any]:
     return telegram_user
 
 
-async def _miniapp_context(request: web.Request) -> tuple[str, dict[str, Any], dict[str, Any], dict[str, Any], dict[str, str], aiohttp.ClientSession]:
+async def _miniapp_context(request: web.Request) -> tuple[str, dict[str, Any], dict[str, Any], dict[str, Any], dict[str, str], aiohttp.ClientSession, dict[str, Any]]:
     try:
         payload = await request.json()
     except Exception:
@@ -7906,7 +7906,7 @@ async def _miniapp_context(request: web.Request) -> tuple[str, dict[str, Any], d
         driver_id=str(driver.get("id") or ""),
     )
     park = get_park_by_id(str(driver["park_id"]))
-    return chat_id, telegram_user, user_record, driver, park, session
+    return chat_id, telegram_user, user_record, driver, park, session, payload
 
 
 def _miniapp_error_response(exc: MiniAppRequestError) -> web.Response:
@@ -7943,7 +7943,7 @@ async def handle_miniapp_js(request: web.Request) -> web.Response:
 
 async def handle_miniapp_bootstrap(request: web.Request) -> web.Response:
     try:
-        chat_id, telegram_user, user_record, driver, park, session = await _miniapp_context(request)
+        chat_id, telegram_user, user_record, driver, park, session, _request_payload = await _miniapp_context(request)
         del telegram_user, user_record
 
         income_result, stats_result = await asyncio.gather(
@@ -8067,6 +8067,7 @@ async def handle_miniapp_bootstrap(request: web.Request) -> web.Response:
                 "courier_chat": LUNAPARK_CHAT_URL,
                 "thermobox": THERMOBOX_URL,
                 "connect": CONNECT_PROFILE_URL,
+                "study": LUNAPARK_STUDY_URL,
                 "support_phone_raw": re.sub(r"\D", "", SUPPORT_PHONE_DISPLAY),
             },
             "data_stale": bool(income.get("stale")),
@@ -8091,7 +8092,7 @@ async def handle_miniapp_bootstrap(request: web.Request) -> web.Response:
 
 async def handle_miniapp_adjustments(request: web.Request) -> web.Response:
     try:
-        _chat_id, _telegram_user, _user_record, driver, park, session = await _miniapp_context(request)
+        _chat_id, _telegram_user, _user_record, driver, park, session, _request_payload = await _miniapp_context(request)
         items = await _get_driver_adjustments_list(
             session, park, str(driver["id"]), force_refresh=False
         )
@@ -8108,6 +8109,44 @@ async def handle_miniapp_adjustments(request: web.Request) -> web.Response:
                 "ok": False,
                 "error": "temporarily_unavailable",
                 "message": "Не удалось загрузить корректировки. Попробуй ещё раз позже.",
+            },
+            status=503,
+            headers={"Cache-Control": "no-store"},
+        )
+
+
+
+
+async def handle_miniapp_ask(request: web.Request) -> web.Response:
+    try:
+        chat_id, _telegram_user, _user_record, _driver, _park, _session, payload = await _miniapp_context(request)
+        question = str(payload.get("message") or "").strip()
+        if len(question) < 3:
+            raise MiniAppRequestError(400, "message_too_short", "Напиши вопрос — хотя бы несколько слов.")
+        if len(question) > 400:
+            raise MiniAppRequestError(413, "message_too_long", "Вопрос слишком длинный. Сократи его до 400 символов.")
+        if not check_flood_limit(chat_id):
+            raise MiniAppRequestError(429, "rate_limited", "Слишком много сообщений подряд. Подожди немного и попробуй снова.")
+
+        answer = await answer_simple_question_with_ai(question, chat_id)
+        if not answer:
+            answer = (
+                "Сейчас не получилось подготовить ответ. Попробуй сформулировать вопрос иначе "
+                "или напиши менеджеру Лунапарка."
+            )
+        return web.json_response(
+            {"ok": True, "answer": answer},
+            headers={"Cache-Control": "no-store"},
+        )
+    except MiniAppRequestError as exc:
+        return _miniapp_error_response(exc)
+    except Exception:
+        logger.exception("Mini App AI assistant: непредвиденная ошибка")
+        return web.json_response(
+            {
+                "ok": False,
+                "error": "temporarily_unavailable",
+                "message": "ИИ-помощник сейчас недоступен. Попробуй ещё раз позже.",
             },
             status=503,
             headers={"Cache-Control": "no-store"},
@@ -8270,6 +8309,7 @@ def create_app() -> web.Application:
     app.router.add_get("/miniapp/app.js", handle_miniapp_js)
     app.router.add_post("/api/miniapp/bootstrap", handle_miniapp_bootstrap)
     app.router.add_post("/api/miniapp/adjustments", handle_miniapp_adjustments)
+    app.router.add_post("/api/miniapp/ask", handle_miniapp_ask)
     app.router.add_get("/health", handle_health)
     app.router.add_post("/", handle_amocrm_webhook)
     app.router.add_post("/webhook/telegram", handle_tg_webhook)
