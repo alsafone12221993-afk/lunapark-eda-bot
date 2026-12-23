@@ -3686,8 +3686,9 @@ async def _get_cached_driver_month_orders(
         is_closed_month = month_end_local.astimezone(timezone.utc) <= now_utc
         cache_age = now_ts - float((cached or {}).get("updated_at") or 0)
 
-        if cached is not None and is_closed_month and not cached.get("stale"):
-            return cached_items
+        if cached is not None and is_closed_month:
+            if not cached.get("stale") or cache_age < MONTH_ORDER_CACHE_TTL_SEC:
+                return cached_items
         if (
             not force_refresh
             and cached is not None
@@ -8514,7 +8515,7 @@ async def handle_miniapp_stats(request: web.Request) -> web.Response:
                 force_refresh=True,
             )
         )
-        done, pending = await asyncio.wait({income_task, stats_task}, timeout=27)
+        done, pending = await asyncio.wait({income_task, stats_task}, timeout=55)
         for task in pending:
             task.cancel()
         if pending:
