@@ -72,10 +72,10 @@
       '<section class="section"><div class="section-title"><div><span class="eyebrow">RELIABILITY</span><h2>Fleet API и синхронизация</h2></div></div>' +
       '<div class="circuits">' + circuitMarkup(d.fleet_circuits) + '</div><pre class="report">' + esc(d.fleet_text) + '</pre></section>' +
       '<section class="section"><div class="section-title"><div><span class="eyebrow">REQUEST METRICS</span><h2>Запросы Fleet API</h2></div></div>' +
-      '<div class="metric-table">' + Object.keys(d.fleet_metrics || {}).sort().map(function (key) {
+      '<div class="metric-table">' + (Object.keys(d.fleet_metrics || {}).sort().map(function (key) {
         const m = d.fleet_metrics[key] || {};
         return '<div class="metric-row"><b>' + esc(key) + '</b><span>Запросы ' + esc(m.requests || 0) + '</span><span>Таймауты ' + esc(m.timeouts || 0) + '</span><span>429 ' + esc(m.http_429 || 0) + '</span><span>5xx ' + esc(m.http_5xx || 0) + '</span></div>';
-      }).join("") || '<div class="empty">Метрики пока не накоплены.</div>' + '</div></section>' +
+      }).join("") || '<div class="empty">Метрики пока не накоплены.</div>') + '</div></section>' +
       '<footer>Обновлено: ' + esc(new Date(d.updated_at).toLocaleString("ru-RU")) + '<br>Технические ошибки доступны только администраторам.</footer>';
   }
 
