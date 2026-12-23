@@ -10240,7 +10240,7 @@ async def build_fleet_sync_status_text() -> str:
                 """
                 SELECT driver_id, fail_count, last_error
                 FROM fleet_courier_sync_state
-                WHERE fail_count > 0 AND last_error IS NOT NULL
+                WHERE last_error IS NOT NULL
                 ORDER BY fail_count DESC, updated_at DESC
                 LIMIT 5
                 """
