@@ -5276,17 +5276,22 @@ async def show_courier_welcome(chat_id: int | str, driver: dict[str, Any]) -> No
         tpl.format(name=first_name, bonus_part=bonus_part),
         reply_markup=kb_courier_cabinet(show_bonus=show_bonus),
     )
-    # Inline Web App buttons and the bot menu button provide signed initData.
-    # Do not use KeyboardButton.web_app here: that launch mode is intended for sendData
-    # and does not provide the same initData contract needed by this authenticated cabinet.
-    if MINI_APP_URL and not WAZZUP_ENABLED:
+    # Две привычные кнопки открывают Mini App сразу на нужной вкладке.
+    # Inline Web App buttons передают подписанный Telegram initData.
+    if MINI_APP_URL:
+        separator = "&" if "?" in MINI_APP_URL else "?"
+        stats_url = f"{MINI_APP_URL}{separator}view=stats"
+        income_url = f"{MINI_APP_URL}{separator}view=home"
         await tg_send_text(
             chat_id,
-            "📱 Открой личный кабинет: здесь твой баланс, доход, статистика, профиль и помощь.",
+            "Выбери раздел личного кабинета:",
             reply_markup={
-                "inline_keyboard": [[
-                    {"text": "Открыть личный кабинет", "web_app": {"url": MINI_APP_URL}}
-                ]]
+                "inline_keyboard": [
+                    [
+                        {"text": "📊 Моя статистика", "web_app": {"url": stats_url}},
+                        {"text": "💰 Доход в парке", "web_app": {"url": income_url}},
+                    ]
+                ]
             },
         )
 
@@ -7884,34 +7889,106 @@ async def _miniapp_context(request: web.Request) -> tuple[str, dict[str, Any], d
             "Этот номер привязан к другому Telegram-аккаунту. Обратись в поддержку для проверки.",
         )
 
-    session = await _get_fleet_http_session()
-    try:
-        profiles = await _find_all_profiles_by_phone(session, phone)
-    except Exception as exc:
-        logger.warning("Mini App: не удалось проверить профиль chat_id=%s: %s", chat_id, type(exc).__name__)
-        raise MiniAppRequestError(
-            503,
-            "fleet_unavailable",
-            "Сейчас не получилось связаться с базой парка. Попробуй обновить кабинет чуть позже.",
-        )
-
-    if not profiles:
-        raise MiniAppRequestError(
-            404,
-            "profile_not_found",
-            "Не удалось найти профиль по подтверждённому номеру. Проверь номер в Яндекс Про или напиши в поддержку.",
-        )
-
     saved_driver_id = str(user_record.get("driver_id") or "")
     saved_park_id = str(user_record.get("park_id") or "")
-    driver = next(
-        (item for item in profiles if saved_driver_id and str(item.get("id") or "") == saved_driver_id),
-        None,
-    )
-    if driver is None and saved_park_id:
-        driver = next((item for item in profiles if str(item.get("park_id") or "") == saved_park_id), None)
+    session = await _get_fleet_http_session()
+
+    # Сначала ищем ранее подтверждённый профиль в оперативном/дисковом кэше.
+    # Это позволяет открыть баланс без повторной выгрузки всех водителей парка.
+    driver = None
+    cached_driver = None
+    cached_fresh = False
+    disk_all = _read_json(DRIVERS_CACHE_FILE, {})
+    if not isinstance(disk_all, dict):
+        disk_all = {}
+
+    for configured_park in PARKS_CONFIG:
+        park_id = str(configured_park.get("park_id") or "")
+        if saved_park_id and park_id != saved_park_id:
+            continue
+
+        mem_entry = DRIVERS_CACHE.get(park_id) or {}
+        mem_profiles = mem_entry.get("data") if isinstance(mem_entry, dict) else None
+        disk_entry = disk_all.get(park_id) if isinstance(disk_all.get(park_id), dict) else {}
+        disk_profiles = disk_entry.get("profiles") if isinstance(disk_entry.get("profiles"), list) else []
+
+        profiles_source = mem_profiles if isinstance(mem_profiles, list) and mem_profiles else disk_profiles
+        if not profiles_source:
+            continue
+
+        matched = _extract_matches_in_park(configured_park, profiles_source, phone)
+        candidate = next(
+            (
+                item for item in matched
+                if saved_driver_id and str(item.get("id") or "") == saved_driver_id
+            ),
+            None,
+        )
+        if candidate is None and not saved_driver_id and matched:
+            candidate = matched[0]
+        if candidate is None:
+            continue
+
+        cached_driver = candidate
+        if isinstance(mem_profiles, list) and mem_profiles:
+            age = time.monotonic() - float(mem_entry.get("ts") or 0)
+            cached_fresh = 0 <= age < DRIVERS_TTL_SEC
+        else:
+            age = time.time() - float(disk_entry.get("updated_at") or 0)
+            cached_fresh = 0 <= age < DRIVERS_TTL_SEC
+        if cached_fresh:
+            driver = candidate
+        break
+
     if driver is None:
-        driver = profiles[0]
+        try:
+            profiles = await asyncio.wait_for(
+                _find_all_profiles_by_phone(session, phone),
+                timeout=12,
+            )
+        except Exception as exc:
+            if cached_driver is not None:
+                logger.warning(
+                    "Mini App: Fleet API недоступен, используем сохранённый профиль chat_id=%s error=%s",
+                    chat_id, type(exc).__name__,
+                )
+                driver = cached_driver
+            else:
+                logger.warning(
+                    "Mini App: не удалось проверить профиль chat_id=%s error=%s",
+                    chat_id, type(exc).__name__,
+                )
+                raise MiniAppRequestError(
+                    503,
+                    "fleet_unavailable",
+                    "База парка отвечает слишком долго. Попробуй обновить кабинет чуть позже.",
+                )
+        else:
+            if not profiles:
+                if cached_driver is not None:
+                    driver = cached_driver
+                else:
+                    raise MiniAppRequestError(
+                        404,
+                        "profile_not_found",
+                        "Не удалось найти профиль по подтверждённому номеру. Проверь номер в Яндекс Про или напиши в поддержку.",
+                    )
+            else:
+                driver = next(
+                    (
+                        item for item in profiles
+                        if saved_driver_id and str(item.get("id") or "") == saved_driver_id
+                        and (not saved_park_id or str(item.get("park_id") or "") == saved_park_id)
+                    ),
+                    None,
+                )
+                if driver is None and saved_park_id:
+                    driver = next(
+                        (item for item in profiles if str(item.get("park_id") or "") == saved_park_id),
+                        None,
+                    )
+                if driver is None:
+                    driver = profiles[0]
 
     save_user_session(
         chat_id,
