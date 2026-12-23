@@ -36,7 +36,7 @@ class RepositoryContracts(unittest.TestCase):
         self.assertIn("fleet_courier_sync_state", self.bot)
         self.assertIn("fleet_courier_monthly_summaries", self.bot)
         self.assertIn("FOR UPDATE SKIP LOCKED", self.bot)
-        self.assertIn("Circuit OPEN", self.bot)
+        self.assertIn("circuit OPEN", self.bot)
         migration = ROOT / "migrations" / "001_fleet_reliability.sql"
         self.assertTrue(migration.is_file() and migration.stat().st_size > 0)
 
