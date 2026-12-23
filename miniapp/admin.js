@@ -1,117 +1,22 @@
 (function () {
-  "use strict";
-  const root = document.getElementById("admin-app");
-  const tg = window.Telegram && window.Telegram.WebApp;
-  const state = { loading: true, error: "", data: null, period: 7, busy: false };
-
-  function esc(value) {
-    return String(value == null ? "" : value).replace(/[&<>"']/g, function (ch) {
-      return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch];
-    });
-  }
-
-  async function api(action, extra) {
-    if (!tg || !tg.initData) throw new Error("Открой админ-панель через Telegram.");
-    const response = await fetch("/api/adminapp/dashboard", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      credentials: "same-origin",
-      cache: "no-store",
-      body: JSON.stringify(Object.assign({ init_data: tg.initData, action: action || "dashboard" }, extra || {}))
-    });
-    let payload = {};
-    try { payload = await response.json(); } catch (_) {}
-    if (!response.ok || !payload.ok) {
-      const error = new Error(payload.message || "Не удалось получить данные.");
-      error.code = payload.error || "request_failed";
-      throw error;
-    }
-    return payload;
-  }
-
-  function renderError() {
-    root.innerHTML = '<div class="top"><div class="brand"><div class="logo">Л</div><div><b>Лунапарк</b><span>Админ-панель</span></div></div></div>' +
-      '<section class="error"><div class="error-icon">!</div><h2>Нет доступа</h2><p>' + esc(state.error || "Не удалось открыть панель.") + '</p>' +
-      '<button class="primary" data-action="reload">Повторить</button></section>';
-  }
-
-  function circuitMarkup(items) {
-    if (!items || !items.length) return '<div class="empty">Circuit Breaker не зафиксировал открытых пауз.</div>';
-    return items.map(function (item) {
-      const open = Number(item.remaining_sec || 0) > 0;
-      return '<article class="circuit ' + (open ? "warn" : "ok") + '">' +
-        '<div class="circuit-head"><b>' + esc(item.group) + '</b><span>' + (open ? "Пауза · " + esc(item.remaining_sec) + " сек." : "Работает") + '</span></div>' +
-        '<div class="muted">Ошибок подряд: ' + esc(item.failures) + '</div>' +
-        (item.last_reason ? '<p class="reason">' + esc(item.last_reason) + '</p>' : '') +
-        '</article>';
-    }).join("");
-  }
-
-  function metricCards(data) {
-    return '<div class="metrics">' +
-      '<article class="metric"><span>Пользователи бота</span><strong>' + esc(data.users_total) + '</strong></article>' +
-      '<article class="metric"><span>Заявки на подключение</span><strong>' + esc(data.applications_total) + '</strong></article>' +
-      '<article class="metric"><span>Период сводки</span><strong>' + esc(data.period_days) + ' дн.</strong></article>' +
-      '</div>';
-  }
-
-  function render() {
-    if (!state.data) { renderError(); return; }
-    const d = state.data;
-    root.innerHTML =
-      '<header class="top"><div class="brand"><div class="logo">Л</div><div><b>Лунапарк</b><span>Панель управления</span></div></div>' +
-      '<button class="icon-button" data-action="reload" aria-label="Обновить">↻</button></header>' +
-      '<section class="hero"><div class="eyebrow">ADMIN CONTROL CENTER</div><h1>Добро пожаловать</h1>' +
-      '<p>Оперативная сводка, состояние Fleet API и синхронизации бота.</p>' +
-      '<div class="hero-foot"><span class="live-dot"></span> Доступ подтверждён · ' + (d.admin && d.admin.superadmin ? "Суперадминистратор" : "Администратор") + '</div></section>' +
-      metricCards(d) +
-      '<section class="section"><div class="section-title"><div><span class="eyebrow">OVERVIEW</span><h2>Сводка парка</h2></div>' +
-      '<label class="period">Период<select id="period-select">' +
-      [7,14,30,60,90,180,365].map(function (n) { return '<option value="' + n + '"' + (Number(d.period_days) === n ? ' selected' : '') + '>' + n + ' дней</option>'; }).join("") +
-      '</select></label></div><pre class="report">' + esc(d.summary_text) + '</pre></section>' +
-      '<section class="section"><div class="section-title"><div><span class="eyebrow">RELIABILITY</span><h2>Fleet API и синхронизация</h2></div></div>' +
-      '<div class="circuits">' + circuitMarkup(d.fleet_circuits) + '</div><pre class="report">' + esc(d.fleet_text) + '</pre></section>' +
-      '<section class="section"><div class="section-title"><div><span class="eyebrow">REQUEST METRICS</span><h2>Запросы Fleet API</h2></div></div>' +
-      '<div class="metric-table">' + (Object.keys(d.fleet_metrics || {}).sort().map(function (key) {
-        const m = d.fleet_metrics[key] || {};
-        return '<div class="metric-row"><b>' + esc(key) + '</b><span>Запросы ' + esc(m.requests || 0) + '</span><span>Таймауты ' + esc(m.timeouts || 0) + '</span><span>429 ' + esc(m.http_429 || 0) + '</span><span>5xx ' + esc(m.http_5xx || 0) + '</span></div>';
-      }).join("") || '<div class="empty">Метрики пока не накоплены.</div>') + '</div></section>' +
-      '<footer>Обновлено: ' + esc(new Date(d.updated_at).toLocaleString("ru-RU")) + '<br>Технические ошибки доступны только администраторам.</footer>';
-  }
-
-  async function load(action, extra) {
-    state.busy = true;
-    try {
-      state.data = await api(action || "dashboard", extra);
-      state.period = state.data.period_days;
-      state.error = "";
-      render();
-    } catch (error) {
-      state.error = error.message || "Ошибка загрузки.";
-      if (!state.data) renderError();
-      else {
-        const note = document.getElementById("admin-error");
-        if (note) note.textContent = state.error;
-      }
-    } finally { state.busy = false; }
-  }
-
-  root.addEventListener("click", function (event) {
-    const button = event.target.closest("[data-action]");
-    if (!button || state.busy) return;
-    if (button.dataset.action === "reload") load("dashboard");
-  });
-  root.addEventListener("change", function (event) {
-    if (event.target && event.target.id === "period-select" && !state.busy) {
-      load("set_period", { period_days: Number(event.target.value) });
-    }
-  });
-
-  if (tg) {
-    tg.ready();
-    tg.expand();
-    if (tg.setHeaderColor) tg.setHeaderColor("#090b10");
-    if (tg.setBackgroundColor) tg.setBackgroundColor("#090b10");
-  }
-  load("dashboard");
+"use strict";
+const root=document.getElementById("admin-app"), tg=window.Telegram&&window.Telegram.WebApp;
+const state={data:null,busy:false,tab:"home",preview:null};
+function esc(v){return String(v==null?"":v).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
+async function api(action,extra){if(!tg||!tg.initData)throw Error("Открой панель через Telegram.");const r=await fetch("/api/adminapp/dashboard",{method:"POST",headers:{"Content-Type":"application/json"},credentials:"same-origin",cache:"no-store",body:JSON.stringify(Object.assign({init_data:tg.initData,action},extra||{}))});let d={};try{d=await r.json();}catch(_){}if(!r.ok||!d.ok)throw Error(d.message||"Ошибка запроса.");return d;}
+function nav(){return '<nav class="tabs">'+[['home','Обзор'],['users','Пользователи'],['broadcast','Рассылка'],['admins','Админы'],['unbind','Привязки']].map(([k,v])=>'<button data-tab="'+k+'" class="'+(state.tab===k?'active':'')+'">'+v+'</button>').join("")+'</nav>';}
+function shell(content){root.innerHTML='<header class="top"><div class="brand"><div class="logo">Л</div><div><b>Лунапарк</b><span>Панель управления</span></div></div><button class="icon-button" data-action="reload">↻</button></header>'+nav()+'<div id="notice"></div>'+content;}
+function home(){const d=state.data||{};shell('<section class="hero"><div class="eyebrow">ADMIN CONTROL CENTER</div><h1>Панель управления</h1><p>Сводка парка, Fleet API и системные показатели.</p></section><div class="metrics"><article class="metric"><span>Пользователи</span><strong>'+esc(d.users_total)+'</strong></article><article class="metric"><span>Заявки</span><strong>'+esc(d.applications_total)+'</strong></article><article class="metric"><span>Период</span><strong>'+esc(d.period_days)+' дн.</strong></article></div><section class="section"><div class="section-title"><h2>Сводка парка</h2><label class="period">Период<select id="period-select">'+[7,14,30,60,90,180,365].map(n=>'<option value="'+n+'" '+(Number(d.period_days)===n?'selected':'')+'>'+n+' дней</option>').join("")+'</select></label></div><pre class="report">'+esc(d.summary_text)+'</pre></section><section class="section"><h2>Fleet API и синхронизация</h2><pre class="report">'+esc(d.fleet_text)+'</pre><div class="circuits">'+(d.fleet_circuits||[]).map(x=>'<article class="circuit"><b>'+esc(x.group)+'</b><span>'+esc(x.remaining_sec>0?'Пауза · '+x.remaining_sec+' сек.':'Работает')+'</span><small>Ошибок подряд: '+esc(x.failures)+'</small></article>').join("")+'</div></section><section class="section"><h2>Метрики запросов</h2><pre class="report">'+esc(JSON.stringify(d.fleet_metrics||{},null,2))+'</pre></section>');}
+function users(){shell('<section class="section"><h2>Пользователи бота</h2><p class="muted">Последние 100 записей. Всего: '+esc(state.usersTotal||0)+'</p><div class="user-list">'+(state.users||[]).map(u=>'<article class="user"><b>'+esc(u.name)+'</b><span>'+esc(u.username?'@'+u.username:'Без username')+' · ID '+esc(u.id)+'</span><small>'+esc(u.phone||'Телефон не указан')+' · '+esc(u.last_seen)+'</small><small>Последнее действие: '+esc(u.last_action)+'</small><em class="'+(u.blocked?'bad':'good')+'">'+(u.blocked?'Недоступен':'Доступен')+'</em></article>').join("")+'</div></section>');}
+function admins(){const a=state.admins||[];shell('<section class="section"><h2>Администраторы</h2><p class="muted">Суперадминистратор: '+esc(state.superadminId)+'</p><div class="user-list">'+a.map(id=>'<article class="admin-row"><b>'+esc(id)+'</b>'+(id===state.superadminId?'<span>Суперадминистратор</span>':'<button class="danger" data-remove="'+esc(id)+'" '+(!state.isSuper?'disabled':'')+'>Удалить</button>')+'</article>').join("")+'</div>'+(state.isSuper?'<div class="form-card"><h3>Добавить администратора</h3><input id="admin-id" inputmode="numeric" placeholder="Telegram ID"><button class="primary" data-action="add-admin">Добавить</button></div>':'<p class="muted">Управление доступно только суперадминистратору.</p>')+'</section>');}
+function broadcast(){shell('<section class="section"><h2>Массовая рассылка</h2><p class="muted">Сообщение будет отправлено всем пользователям бота. Сначала сформируй предпросмотр.</p><textarea id="broadcast-text" maxlength="3000" placeholder="Текст сообщения..."></textarea><div class="counter" id="counter">0 / 3000</div><button class="primary" data-action="preview">Проверить рассылку</button>'+(state.preview?'<div class="preview"><h3>Предпросмотр</h3><p>Получателей: <b>'+esc(state.preview.audience)+'</b></p><pre class="report">'+esc(state.preview.text)+'</pre><button class="primary" data-action="send">Подтвердить отправку</button><button class="secondary" data-action="cancel">Отменить</button></div>':'')+'</section>');}
+function unbind(){shell('<section class="section"><h2>Сброс привязки</h2><p class="muted">Доступно только суперадминистратору. После сброса курьер сможет заново привязать Telegram.</p><div class="form-card"><input id="unbind-phone" inputmode="tel" placeholder="Номер телефона"><button class="danger" data-action="unbind" '+(!state.isSuper?'disabled':'')+'>Сбросить привязку</button></div></section>');}
+async function loadHome(){state.data=await api("dashboard");home();}
+async function openTab(tab){state.tab=tab;state.preview=null;if(tab==="home")return loadHome();if(tab==="users"){const d=await api("users");state.users=d.users;state.usersTotal=d.total;users();}else if(tab==="admins"){const d=await api("admins");state.admins=d.admins;state.superadminId=d.superadmin_id;state.isSuper=d.is_superadmin;admins();}else if(tab==="broadcast")broadcast();else if(tab==="unbind"){const d=await api("admins");state.isSuper=d.is_superadmin;unbind();}}
+function notice(msg){const n=document.getElementById("notice");if(n)n.innerHTML='<div class="notice">'+esc(msg)+'</div>';else alert(msg);}
+root.addEventListener("click",async e=>{const t=e.target.closest("[data-tab],[data-action],[data-remove]");if(!t||state.busy)return;try{state.busy=true;if(t.dataset.tab){await openTab(t.dataset.tab);}else if(t.dataset.remove){if(!confirm("Удалить администратора "+t.dataset.remove+"?"))return;const d=await api("remove_admin",{telegram_id:t.dataset.remove});state.admins=d.admins;admins();}else if(t.dataset.action==="reload"){await openTab(state.tab);}else if(t.dataset.action==="add-admin"){const id=document.getElementById("admin-id").value.trim();const d=await api("add_admin",{telegram_id:id});state.admins=d.admins;admins();notice("Администратор добавлен.");}else if(t.dataset.action==="preview"){const text=document.getElementById("broadcast-text").value.trim();const d=await api("broadcast_preview",{text});state.preview=d;broadcast();}else if(t.dataset.action==="send"){if(!state.preview||!confirm("Отправить сообщение всем "+state.preview.audience+" получателям?"))return;const d=await api("broadcast_send",{token:state.preview.token});state.preview=null;broadcast();notice("Рассылка завершена. Доставлено: "+d.result.delivered+", ошибок: "+d.result.failed+".");}else if(t.dataset.action==="cancel"){await api("broadcast_cancel");state.preview=null;broadcast();}else if(t.dataset.action==="unbind"){const phone=document.getElementById("unbind-phone").value.trim();if(!confirm("Сбросить привязку номера "+phone+"?"))return;const d=await api("unbind",{phone});notice(d.message);}}catch(err){notice(err.message||"Ошибка");}finally{state.busy=false;}});
+root.addEventListener("change",async e=>{if(e.target.id==="period-select"){try{await api("set_period",{period_days:Number(e.target.value)});await loadHome();}catch(err){notice(err.message);}}});
+root.addEventListener("input",e=>{if(e.target.id==="broadcast-text"){const c=document.getElementById("counter");if(c)c.textContent=e.target.value.length+" / 3000";}});
+if(tg){tg.ready();tg.expand();if(tg.setHeaderColor)tg.setHeaderColor("#090b10");if(tg.setBackgroundColor)tg.setBackgroundColor("#090b10");}
+loadHome().catch(err=>{root.innerHTML='<section class="error"><h2>Не удалось открыть панель</h2><p>'+esc(err.message)+'</p><button class="primary" onclick="location.reload()">Повторить</button></section>';});
 })();
