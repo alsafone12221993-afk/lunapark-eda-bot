@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - feature/courier-miniapp
+      - feature/fleet-background-sync
   pull_request:
     branches:
       - main
@@ -23,8 +24,14 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "20"
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
       - name: Compile bot
         run: python -m py_compile bot.py
+      - name: Run Fleet reliability unit tests
+        env:
+          DATA_DIR: ${{ runner.temp }}/lunapark-fleet-sync-tests
+        run: python -m unittest discover -s tests -v
       - name: Check Mini App JavaScript
         run: node --check miniapp/app.js
       - name: Check Mini App assets
@@ -32,26 +39,6 @@ jobs:
           test -s miniapp/index.html
           test -s miniapp/app.css
           test -s miniapp/app.js
-          grep -q 'handle_miniapp_bootstrap' bot.py
-          grep -q 'handle_miniapp_stats' bot.py
-          grep -q 'handle_miniapp_monthly_history' bot.py
-          grep -q 'handle_miniapp_ask' bot.py
-          grep -q 'Открой личный кабинет: здесь твой баланс' bot.py
-          grep -q 'Открыть личный кабинет' bot.py
-          ! grep -q 'Выбери раздел личного кабинета' bot.py
-          grep -q 'cabinet_back_start' bot.py
-          grep -q '_fetch_driver_profile_by_id' bot.py
-          grep -q '/v2/parks/driver-profiles/transactions/list' bot.py
-          grep -q 'DRIVER_MONTH_ORDERS_CACHE' bot.py
-          grep -q 'MONTHLY_COURIER_SUMMARIES' bot.py
-          grep -q '/v2/parks/orders/list' bot.py
-          grep -q 'eats_courier_type' bot.py
-          grep -q 'void loadStats(false)' miniapp/app.js
-          grep -q '5 \* 60 \* 1000' miniapp/app.js
-          grep -q 'refreshOpenCabinet' miniapp/app.js
-          grep -q 'tg.BackButton.onClick' miniapp/app.js
-          grep -q 'data-action="back"' miniapp/app.js
-          grep -q 'Instrument Serif' miniapp/app.css
-          grep -q 'DM Mono' miniapp/app.css
-          grep -q 'Manrope' miniapp/index.html
-          ! grep -qi 'итоги 2026' bot.py
+          test -s migrations/001_fleet_reliability.sql
+          test -s tests/test_fleet_reliability.py
+          test -s tests/test_repository_contracts.py
