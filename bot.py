@@ -3657,6 +3657,111 @@ async def _fetch_driver_orders_window(
 
 
 
+async def _get_cached_driver_month_orders(
+    session: aiohttp.ClientSession,
+    park: dict[str, str],
+    driver_id: str,
+    month_start_local: datetime,
+    month_end_local: datetime,
+    now_utc: datetime,
+    force_refresh: bool = False,
+) -> list[dict[str, Any]]:
+    """Хранит заказы по месяцам отдельно для каждого driver_id; текущий месяц обновляет инкрементально."""
+    park_id = str(park["park_id"])
+    month_key = month_start_local.strftime("%Y-%m")
+    cache_key = f"{park_id}:{driver_id}:{month_key}"
+    month_start_utc = month_start_local.astimezone(timezone.utc)
+    month_end_utc = min(month_end_local.astimezone(timezone.utc), now_utc)
+    if month_end_utc <= month_start_utc:
+        return []
+
+    async with _MONTHLY_ORDER_LOCKS[cache_key]:
+        now_ts = time.time()
+        cached = DRIVER_MONTH_ORDERS_CACHE.get(cache_key)
+        cached_items = (
+            [item for item in cached.get("items", []) if isinstance(item, dict)]
+            if isinstance(cached, dict) and isinstance(cached.get("items"), list)
+            else []
+        )
+        is_closed_month = month_end_local.astimezone(timezone.utc) <= now_utc
+        cache_age = now_ts - float((cached or {}).get("updated_at") or 0)
+
+        if cached is not None and is_closed_month and not cached.get("stale"):
+            return cached_items
+        if (
+            not force_refresh
+            and cached is not None
+            and not cached.get("stale")
+            and cache_age < MONTH_ORDER_CACHE_TTL_SEC
+        ):
+            return cached_items
+
+        last_full_sync = float((cached or {}).get("last_full_sync") or 0)
+        full_sync_due = (
+            not isinstance(cached, dict)
+            or not last_full_sync
+            or now_ts - last_full_sync >= MONTH_ORDER_FULL_SYNC_TTL_SEC
+        )
+        # Раз в сутки сверяем весь месяц; между сверками обновляем последние 48 часов.
+        dt_from = month_start_utc if full_sync_due else max(
+            month_start_utc, now_utc - timedelta(hours=48)
+        )
+        try:
+            fresh = await _fetch_driver_orders_window(
+                session, park, driver_id, dt_from, month_end_utc
+            )
+            merged: dict[str, dict[str, Any]] = {}
+            for order in cached_items + fresh:
+                order_dt = _parse_order_dt(order)
+                if order_dt is not None and not (month_start_utc <= order_dt < month_end_utc):
+                    continue
+                order_id = str(order.get("id") or "").strip()
+                if not order_id:
+                    raw = json.dumps(order, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+                    order_id = "hash:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+                merged[order_id] = order
+
+            items = list(merged.values())
+            DRIVER_MONTH_ORDERS_CACHE[cache_key] = {
+                "month": month_key,
+                "updated_at": now_ts,
+                "last_full_sync": now_ts if full_sync_due else last_full_sync,
+                "stale": False,
+                "items": items,
+            }
+
+            # Сырые заказы храним за последние два месяца; долгосрочные итоги
+            # остаются отдельно в MONTHLY_COURIER_SUMMARIES.
+            prefix = f"{park_id}:{driver_id}:"
+            for old_key in list(DRIVER_MONTH_ORDERS_CACHE):
+                if not old_key.startswith(prefix) or old_key == cache_key:
+                    continue
+                old_month = old_key.rsplit(":", 1)[-1]
+                try:
+                    old_start = datetime.strptime(old_month, "%Y-%m").date()
+                    keep_from = (month_start_local.date() - timedelta(days=40)).replace(day=1)
+                    if old_start < keep_from:
+                        DRIVER_MONTH_ORDERS_CACHE.pop(old_key, None)
+                except ValueError:
+                    continue
+
+            _save_fleet_response_cache()
+            logger.info(
+                "Fleet courier monthly orders: driver=%s month=%s fetched=%s total=%s full_sync=%s",
+                driver_id, month_key, len(fresh), len(items), full_sync_due,
+            )
+            return items
+        except Exception as exc:
+            if isinstance(cached, dict) and isinstance(cached.get("items"), list):
+                cached["stale"] = True
+                logger.warning(
+                    "Fleet courier monthly orders: use saved month=%s driver=%s count=%s error=%s",
+                    month_key, driver_id, len(cached_items), type(exc).__name__,
+                )
+                return cached_items
+            raise
+
+
 async def _get_driver_orders_stats(
     session: aiohttp.ClientSession,
     park: dict[str, str],
@@ -3672,20 +3777,54 @@ async def _get_driver_orders_stats(
             return cached["data"]
 
         now = datetime.now(timezone.utc)
+        now_local = datetime.now(MSK_TZ)
         week_ago = now - timedelta(days=7)
         month_ago = now - timedelta(days=30)
-        day_start = datetime.now(MSK_TZ).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+        day_start = now_local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+        current_month_start_local = now_local.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        next_month_start_local = (
+            current_month_start_local.replace(year=current_month_start_local.year + 1, month=1)
+            if current_month_start_local.month == 12
+            else current_month_start_local.replace(month=current_month_start_local.month + 1)
+        )
+        previous_month_end_local = current_month_start_local
+        previous_month_start_local = (current_month_start_local - timedelta(days=1)).replace(
+            day=1, hour=0, minute=0, second=0, microsecond=0
+        )
+        previous_month_key = previous_month_start_local.strftime("%Y-%m")
+        current_month_key = current_month_start_local.strftime("%Y-%m")
         goal_end = goal_start_dt + timedelta(days=GOAL_DAYS)
-        window_from = min(month_ago, goal_start_dt)
 
         try:
-            orders = await _fetch_driver_orders_window(session, park, driver_id, window_from, now)
+            previous_orders, current_orders = await asyncio.gather(
+                _get_cached_driver_month_orders(
+                    session, park, driver_id,
+                    previous_month_start_local, previous_month_end_local,
+                    now, force_refresh=False,
+                ),
+                _get_cached_driver_month_orders(
+                    session, park, driver_id,
+                    current_month_start_local, next_month_start_local,
+                    now, force_refresh=force_refresh,
+                ),
+            )
+            orders_by_id: dict[str, dict[str, Any]] = {}
+            for order in previous_orders + current_orders:
+                oid = str(order.get("id") or "").strip()
+                if not oid:
+                    raw = json.dumps(order, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+                    oid = "hash:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+                orders_by_id[oid] = order
+            orders = list(orders_by_id.values())
         except Exception as exc:
             logger.warning("orders/list ошибка для %s: %s", driver_id, exc)
             if cached and cached.get("data", {}).get("ok"):
-                return cached["data"]
+                stale_data = dict(cached["data"])
+                stale_data["stale"] = True
+                return stale_data
             return {
                 "ok": False,
+                "stale": True,
                 "error": str(exc),
                 "completed_7d": 0,
                 "completed_goal": 0,
@@ -3693,26 +3832,32 @@ async def _get_driver_orders_stats(
                 "distance_km_7d": 0.0,
                 "distance_estimated": False,
                 "periods": _empty_periods(),
+                "monthly": {},
             }
 
         starts = {"day": day_start, "week": week_ago, "month": month_ago}
         agg = _empty_periods()
+        monthly_agg: dict[str, dict[str, Any]] = {
+            previous_month_key: {"orders": 0, "order_amount": 0.0, "km": 0.0, "km_missing": 0, "km_est": 0},
+            current_month_key: {"orders": 0, "order_amount": 0.0, "km": 0.0, "km_missing": 0, "km_est": 0},
+        }
         completed_goal = 0
         known_dist = _load_order_distances()
-        pending: list[tuple[datetime, str, list[str], dict[str, Any]]] = []
-        resolved: set[str] = set()
+        pending: list[tuple[datetime, str, list[str], dict[str, Any], str]] = []
         logged_keys = False
 
         for order in orders:
             if not _is_completed_order_status(str(order.get("status") or "")):
                 continue
             odt = _parse_order_dt(order)
-            keys = [k for k, st in starts.items() if (odt is not None and odt >= st) or (odt is None and k != "day")]
+            keys = [
+                key for key, start_dt in starts.items()
+                if (odt is not None and odt >= start_dt) or (odt is None and key != "day")
+            ]
             if odt is None or (goal_start_dt <= odt <= goal_end):
                 completed_goal += 1
-            if not keys:
-                continue
 
+            month_key = odt.astimezone(MSK_TZ).strftime("%Y-%m") if odt else ""
             price = _extract_order_price(order)
             dist_km = _extract_order_distance_km(order)
             oid = str(order.get("id") or "").strip()
@@ -3721,29 +3866,36 @@ async def _get_driver_orders_stats(
                 if isinstance(entry, dict) and _safe_float(entry.get("km")) > 0:
                     dist_km = _safe_float(entry.get("km"))
 
-            for k in keys:
-                agg[k]["orders"] += 1
-                agg[k]["earned"] += price
-                agg[k]["km"] += dist_km
+            for key in keys:
+                agg[key]["orders"] += 1
+                agg[key]["earned"] += price
+                agg[key]["km"] += dist_km
                 if dist_km <= 0:
-                    agg[k]["km_missing"] += 1
+                    agg[key]["km_missing"] += 1
+
+            if month_key in monthly_agg:
+                monthly_item = monthly_agg[month_key]
+                monthly_item["orders"] += 1
+                monthly_item["order_amount"] += price
+                monthly_item["km"] += dist_km
+                if dist_km <= 0:
+                    monthly_item["km_missing"] += 1
 
             if dist_km <= 0 and oid:
                 if not logged_keys:
                     logger.info("orders/list: у заказа нет расстояния, поля заказа: %s", sorted(order.keys()))
                     logged_keys = True
-                pending.append((odt or now, oid, keys, order))
+                pending.append((odt or now, oid, keys, order, month_key))
 
-        # Не блокируем ответ статистики сетевыми запросами треков.
-        # Недостающие расстояния догружаются в фоне и попадут в кэш для следующего открытия.
+        # Треки догружаются в фоне; пока используем приблизительное расстояние по точкам маршрута.
         if pending:
-            pending.sort(key=lambda x: x[0], reverse=True)
+            pending.sort(key=lambda item: item[0], reverse=True)
             scheduled = 0
-            for _odt, oid, _keys, _ord in pending:
+            for _odt, oid, _keys, _order, _month_key in pending:
                 if scheduled >= TRACK_FETCH_LIMIT:
                     break
-                ck = f"{park['park_id']}:{oid}"
-                prev = known_dist.get(ck)
+                track_key = f"{park['park_id']}:{oid}"
+                prev = known_dist.get(track_key)
                 if isinstance(prev, dict) and _safe_float(prev.get("km")) > 0:
                     continue
                 if isinstance(prev, dict) and time.time() - float(prev.get("ts") or 0) < 6 * 3600:
@@ -3751,24 +3903,43 @@ async def _get_driver_orders_stats(
                 _schedule_order_track_refresh(park, oid)
                 scheduled += 1
 
-            # Пока трек загружается, используем приблизительное расстояние по точкам маршрута.
-            for _odt, oid, keys, ord_item in pending:
+            for _odt, oid, keys, order, month_key in pending:
                 prev = known_dist.get(f"{park['park_id']}:{oid}")
                 if isinstance(prev, dict) and _safe_float(prev.get("km")) > 0:
                     continue
-                est = _estimate_order_distance_km(ord_item)
+                est = _estimate_order_distance_km(order)
                 if est > 0:
-                    for k in keys:
-                        agg[k]["km"] += est
-                        agg[k]["km_missing"] = max(0, agg[k]["km_missing"] - 1)
-                        agg[k]["km_est"] += 1
+                    for key in keys:
+                        agg[key]["km"] += est
+                        agg[key]["km_missing"] = max(0, agg[key]["km_missing"] - 1)
+                        agg[key]["km_est"] += 1
+                    if month_key in monthly_agg:
+                        monthly_agg[month_key]["km"] += est
+                        monthly_agg[month_key]["km_missing"] = max(0, monthly_agg[month_key]["km_missing"] - 1)
+                        monthly_agg[month_key]["km_est"] += 1
 
-        for k in agg:
-            agg[k]["earned"] = round(agg[k]["earned"], 2)
-            agg[k]["km"] = round(agg[k]["km"], 1)
+        for key in agg:
+            agg[key]["earned"] = round(agg[key]["earned"], 2)
+            agg[key]["km"] = round(agg[key]["km"], 1)
+
+        for month_item in monthly_agg.values():
+            month_item["order_amount"] = round(month_item["order_amount"], 2)
+            month_item["km"] = round(month_item["km"], 1)
+
+        previous_cache_key = f"{park['park_id']}:{driver_id}:{previous_month_key}"
+        current_cache_key = f"{park['park_id']}:{driver_id}:{current_month_key}"
+        monthly_stale = {
+            previous_month_key: bool((DRIVER_MONTH_ORDERS_CACHE.get(previous_cache_key) or {}).get("stale", False)),
+            current_month_key: bool((DRIVER_MONTH_ORDERS_CACHE.get(current_cache_key) or {}).get("stale", False)),
+        }
+        monthly_result = {
+            month_key: dict(month_item, stale=monthly_stale.get(month_key, False))
+            for month_key, month_item in monthly_agg.items()
+        }
 
         result = {
             "ok": True,
+            "stale": False,
             "error": "",
             "completed_7d": agg["week"]["orders"],
             "completed_goal": completed_goal,
@@ -3776,6 +3947,7 @@ async def _get_driver_orders_stats(
             "distance_km_7d": agg["week"]["km"],
             "distance_estimated": False,
             "periods": agg,
+            "monthly": monthly_result,
         }
         DRIVER_STATS_CACHE[cache_key] = {"ts": now_mono, "data": result}
         return result
