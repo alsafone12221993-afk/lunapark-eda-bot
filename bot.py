@@ -423,6 +423,8 @@ AFTER_10M_REMINDER_DELAY_SEC = 5
 
 DRIVERS_CACHE: dict[str, dict[str, Any]] = {}
 DRIVERS_TTL_SEC = 3600
+MINIAPP_DRIVER_PROFILE_CACHE: dict[str, dict[str, Any]] = {}
+MINIAPP_DRIVER_PROFILE_TTL_SEC = 60
 PAGE_PAUSE_SEC = 0.5
 
 DRIVER_STATS_CACHE: dict[str, dict[str, Any]] = {}
@@ -484,6 +486,8 @@ def _load_fleet_response_cache() -> None:
                 DRIVER_TRANSACTIONS_CACHE[str(key)] = {
                     "month": str(item.get("month") or ""),
                     "updated_at": float(item.get("updated_at") or 0),
+                    "stale": bool(item.get("stale", False)),
+                    "last_full_sync": float(item.get("last_full_sync") or 0),
                     "items": [x for x in item["items"] if isinstance(x, dict)],
                 }
     if isinstance(income, dict):
@@ -3494,6 +3498,42 @@ async def _find_all_profiles_by_phone(
     return found
 
 
+
+async def _fetch_driver_profile_by_id(
+    session: aiohttp.ClientSession,
+    park: dict[str, str],
+    driver_id: str,
+    verified_phone: str,
+) -> dict[str, Any] | None:
+    """Обновляет только подтверждённый профиль, а не выгружает весь парк."""
+    payload = {
+        "query": {
+            "park": {
+                "id": park["park_id"],
+                "driver_profile": {"id": [driver_id]},
+            }
+        },
+        "limit": 1,
+        "offset": 0,
+    }
+    data = await _post_fleet_with_retry(
+        session,
+        park,
+        "/v1/parks/driver-profiles/list",
+        payload,
+        max_attempts=2,
+        request_timeout_sec=12,
+    )
+    profiles = data.get("driver_profiles") or []
+    if not isinstance(profiles, list):
+        return None
+    matches = _extract_matches_in_park(park, profiles, verified_phone)
+    return next(
+        (item for item in matches if str(item.get("id") or "") == str(driver_id)),
+        None,
+    )
+
+
 def _parse_order_dt(order: dict[str, Any]) -> Optional[datetime]:
     for key in ("ended_at", "created_at", "booked_at", "updated_at"):
         raw = order.get(key)
@@ -3551,17 +3591,19 @@ async def _fetch_driver_orders_window(
 ) -> list[dict[str, Any]]:
     orders: list[dict[str, Any]] = []
     cursor: Any = None
-    for _ in range(6):
+    max_pages = 12
+    for page in range(max_pages):
         payload: dict[str, Any] = {
             "query": {
                 "park": {
                     "id": park["park_id"],
                     "driver_profile": {"id": driver_id},
                     "order": {
-                        "booked_at": {
-                            "from": dt_from.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                            "to": dt_to.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                        }
+                        "ended_at": {
+                            "from": dt_from.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+                            "to": dt_to.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+                        },
+                        "statuses": ["complete"],
                     },
                 }
             },
@@ -3575,11 +3617,19 @@ async def _fetch_driver_orders_window(
         )
         batch = [o for o in (data.get("orders") or []) if isinstance(o, dict)]
         orders.extend(batch)
-        next_cursor = data.get("cursor")
-        if not batch or not next_cursor or next_cursor == cursor:
-            break
+        next_cursor = str(data.get("cursor") or "").strip()
+        if not batch or not next_cursor:
+            return orders
+        if next_cursor == cursor:
+            raise RuntimeError(
+                f"Fleet orders pagination cursor не изменился: driver={driver_id}, page={page + 1}"
+            )
         cursor = next_cursor
-    return orders
+    raise RuntimeError(
+        f"Fleet orders pagination превысила лимит {max_pages} страниц: driver={driver_id}"
+    )
+
+
 
 
 async def _get_driver_orders_stats(
@@ -3730,7 +3780,9 @@ async def _get_driver_adjustments_list(
             return cached["lines"]
 
         try:
-            return await _get_driver_adjustments_list_refresh(session, park, driver_id, cache_key)
+            return await _get_driver_adjustments_list_refresh(
+                session, park, driver_id, cache_key, force_refresh=force_refresh
+            )
         except Exception:
             if cached and isinstance(cached.get("lines"), list):
                 logger.warning("Корректировки: отдаём сохранённый кэш для driver=%s после ошибки Fleet API", driver_id)
@@ -3739,12 +3791,18 @@ async def _get_driver_adjustments_list(
 
 
 async def _get_driver_adjustments_list_refresh(
-    session: aiohttp.ClientSession, park: dict[str, str], driver_id: str, cache_key: str
+    session: aiohttp.ClientSession,
+    park: dict[str, str],
+    driver_id: str,
+    cache_key: str,
+    force_refresh: bool = False,
 ) -> list[str]:
     now_mono = time.time()
     # Используем тот же накопительный кэш, что и экран дохода: один запрос
     # обновляет последние 7 дней, а не повторно выгружает весь месяц.
-    tx_list = await _get_cached_driver_transactions(session, park, driver_id)
+    tx_list = await _get_cached_driver_transactions(
+        session, park, driver_id, force_refresh=force_refresh
+    )
 
     excluded_words = (
         "налог",
@@ -4415,6 +4473,24 @@ async def handle_telegram_callback(update: dict[str, Any]) -> None:
         return
     if not is_admin_user(sender_id, chat_id):
         await answer_callback_query(callback_id, "Нет доступа.", True)
+        return
+
+    if data == "cabinet_back_start":
+        await answer_callback_query(callback_id, "Возвращаю в начало.")
+        if message_id:
+            try:
+                async with aiohttp.ClientSession() as session:
+                    await tg_api(session, "editMessageReplyMarkup", {
+                        "chat_id": chat_id,
+                        "message_id": message_id,
+                        "reply_markup": {"inline_keyboard": []},
+                    })
+            except Exception:
+                logger.debug("Не удалось убрать кнопки кабинета после возврата к старту")
+        await send_start_menu(
+            chat_id,
+            first_name=str(user.get("first_name") or "друг"),
+        )
         return
 
     if data.startswith("broadcast_confirm:") or data.startswith("broadcast_cancel:"):
@@ -5276,17 +5352,18 @@ async def show_courier_welcome(chat_id: int | str, driver: dict[str, Any]) -> No
         tpl.format(name=first_name, bonus_part=bonus_part),
         reply_markup=kb_courier_cabinet(show_bonus=show_bonus),
     )
-    # Одна кнопка открывает Mini App. Все разделы и переключение между ними
-    # находятся уже внутри приложения.
+    # Одна кнопка открывает Mini App. Только для админов рядом есть
+    # возврат к стартовому меню бота.
     if MINI_APP_URL:
+        cabinet_row: list[dict[str, Any]] = [
+            {"text": "Открыть личный кабинет", "web_app": {"url": MINI_APP_URL}}
+        ]
+        if is_admin_user(chat_id, chat_id):
+            cabinet_row.append({"text": "← В начало", "callback_data": "cabinet_back_start"})
         await tg_send_text(
             chat_id,
             "📱 Открой личный кабинет: здесь твой баланс, доход, статистика, профиль и помощь.",
-            reply_markup={
-                "inline_keyboard": [[
-                    {"text": "Открыть личный кабинет", "web_app": {"url": MINI_APP_URL}}
-                ]]
-            },
+            reply_markup={"inline_keyboard": [cabinet_row]},
         )
 
 
@@ -5356,8 +5433,8 @@ async def _fetch_driver_transactions(
             park,
             "/v2/parks/driver-profiles/transactions/list",
             payload,
-            max_attempts=4,
-            request_timeout_sec=45,
+            max_attempts=3,
+            request_timeout_sec=18,
         )
         raw_tx = data.get("transactions") or data.get("items") or data.get("driver_transactions") or []
         batch = [x for x in raw_tx if isinstance(x, dict)] if isinstance(raw_tx, list) else []
@@ -5509,37 +5586,78 @@ async def _get_cached_driver_transactions(
     session: aiohttp.ClientSession,
     park: dict[str, str],
     driver_id: str,
+    force_refresh: bool = False,
 ) -> list[dict[str, Any]]:
-    """Возвращает операции курьера из общего кэша транзакций парка."""
+    """Обновляет журнал только одного курьера по его driver_profile_id."""
     park_id = str(park["park_id"])
     cache_key = f"{park_id}:{driver_id}"
-    try:
-        park_transactions = await _get_cached_park_transactions(session, park)
-        result = [
-            tx for tx in park_transactions
-            if str(tx.get("driver_profile_id") or "").strip() == str(driver_id)
-        ]
-        DRIVER_TRANSACTIONS_CACHE[cache_key] = {
-            "month": datetime.now(MSK_TZ).strftime("%Y-%m"),
-            "updated_at": time.time(),
-            "stale": bool((PARK_TRANSACTIONS_CACHE.get(park_id) or {}).get("stale", False)),
-            "items": result,
-        }
-        return result
-    except Exception:
-        # Совместимость с ранее накопленным персональным кэшем: он остаётся резервом,
-        # но новые успешные загрузки выполняются только общим endpoint парка.
+    async with _TRANSACTION_LOCKS[cache_key]:
+        now_ts = time.time()
+        now_utc = datetime.now(timezone.utc)
+        now_local = now_utc.astimezone(MSK_TZ)
+        history_from = now_utc - timedelta(days=60)
+        month_key = now_local.strftime("%Y-%m")
         cached = DRIVER_TRANSACTIONS_CACHE.get(cache_key)
-        current_month = datetime.now(MSK_TZ).strftime("%Y-%m")
-        cached_items = cached.get("items") if isinstance(cached, dict) else None
-        if isinstance(cached, dict) and cached.get("month") == current_month and isinstance(cached_items, list) and cached_items:
-            cached["stale"] = True
-            logger.warning(
-                "Fleet transactions: используем персональный резервный кэш driver=%s count=%s",
-                driver_id, len(cached_items),
+        raw_cached_items = cached.get("items") if isinstance(cached, dict) else []
+        cached_items = [
+            tx for tx in raw_cached_items
+            if isinstance(tx, dict)
+            and (_parse_tx_dt(tx) is None or _parse_tx_dt(tx) >= history_from)
+        ] if isinstance(raw_cached_items, list) else []
+
+        cache_age = now_ts - float((cached or {}).get("updated_at") or 0)
+        if (
+            not force_refresh
+            and cached
+            and not cached.get("stale")
+            and cache_age < TRANSACTION_CACHE_TTL_SEC
+            and cached_items
+        ):
+            return cached_items
+
+        last_full_sync = float((cached or {}).get("last_full_sync") or 0)
+        full_sync_due = (
+            not last_full_sync
+            or now_ts - last_full_sync >= 86400
+            or not cached_items
+        )
+        # Полная история нужна раз в сутки; при каждом входе обновляем только последние 48 часов.
+        dt_from = history_from if full_sync_due else max(history_from, now_utc - timedelta(hours=48))
+
+        try:
+            fresh = await _fetch_driver_transactions(
+                session, park, driver_id, dt_from, now_utc
             )
-            return [x for x in cached_items if isinstance(x, dict)]
-        raise
+            merged: dict[str, dict[str, Any]] = {}
+            for tx in cached_items + fresh:
+                tx_dt = _parse_tx_dt(tx)
+                if tx_dt is not None and tx_dt < history_from:
+                    continue
+                merged[_transaction_cache_item_key(tx)] = tx
+            items = list(merged.values())
+            DRIVER_TRANSACTIONS_CACHE[cache_key] = {
+                "month": month_key,
+                "updated_at": now_ts,
+                "stale": False,
+                "last_full_sync": now_ts if full_sync_due else last_full_sync,
+                "items": items,
+            }
+            _save_fleet_response_cache()
+            logger.info(
+                "Fleet courier transactions cache: driver=%s fetched=%s total=%s full_sync=%s",
+                driver_id, len(fresh), len(items), full_sync_due,
+            )
+            return items
+        except Exception as exc:
+            if cached_items:
+                cached["stale"] = True
+                logger.warning(
+                    "Fleet courier transactions: API unavailable, use courier cache driver=%s count=%s error=%s",
+                    driver_id, len(cached_items), type(exc).__name__,
+                )
+                return cached_items
+            raise
+
 
 
 
@@ -5556,7 +5674,9 @@ async def _get_driver_income(
         if not force_refresh and cached and (now_mono - cached["ts"]) < INCOME_TTL_SEC:
             return cached["data"]
         try:
-            return await _get_driver_income_refresh(session, park, driver_id, cache_key)
+            return await _get_driver_income_refresh(
+                session, park, driver_id, cache_key, force_refresh=force_refresh
+            )
         except Exception:
             if cached and isinstance(cached.get("data"), dict):
                 logger.warning("Доход: отдаём сохранённый кэш для driver=%s после ошибки Fleet API", driver_id)
@@ -5566,8 +5686,14 @@ async def _get_driver_income(
             raise
 
 
+
+
 async def _get_driver_income_refresh(
-    session: aiohttp.ClientSession, park: dict[str, str], driver_id: str, cache_key: str
+    session: aiohttp.ClientSession,
+    park: dict[str, str],
+    driver_id: str,
+    cache_key: str,
+    force_refresh: bool = False,
 ) -> dict[str, Any]:
     now_mono = time.time()
     now_local = datetime.now(MSK_TZ)
@@ -5578,8 +5704,11 @@ async def _get_driver_income_refresh(
     ).astimezone(timezone.utc)
     month_start = now_local.replace(day=1, hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
 
-    txs = await _get_cached_driver_transactions(session, park, driver_id)
+    txs = await _get_cached_driver_transactions(
+        session, park, driver_id, force_refresh=force_refresh
+    )
 
+    previous_week_start = week_start - timedelta(days=7)
     totals = {"today": 0.0, "week": 0.0, "prev_week": 0.0, "month": 0.0}
     weekday_sums: dict[int, float] = defaultdict(float)
     active_days: set[str] = set()
@@ -5603,6 +5732,8 @@ async def _get_driver_income_refresh(
             totals["month"] += amount
         if dt >= week_start:
             totals["week"] += amount
+        elif previous_week_start <= dt < week_start:
+            totals["prev_week"] += amount
         if dt >= day_start:
             totals["today"] += amount
         local = dt.astimezone(MSK_TZ)
@@ -7854,7 +7985,10 @@ def _validate_miniapp_init_data(raw_init_data: str) -> dict[str, Any]:
     return telegram_user
 
 
-async def _miniapp_context(request: web.Request) -> tuple[str, dict[str, Any], dict[str, Any], dict[str, Any], dict[str, str], aiohttp.ClientSession, dict[str, Any]]:
+async def _miniapp_context(
+    request: web.Request,
+    refresh_profile: bool = False,
+) -> tuple[str, dict[str, Any], dict[str, Any], dict[str, Any], dict[str, str], aiohttp.ClientSession, dict[str, Any]]:
     try:
         payload = await request.json()
     except Exception:
@@ -7886,54 +8020,43 @@ async def _miniapp_context(request: web.Request) -> tuple[str, dict[str, Any], d
     saved_driver_id = str(user_record.get("driver_id") or "")
     saved_park_id = str(user_record.get("park_id") or "")
     session = await _get_fleet_http_session()
-
-    # Сначала ищем ранее подтверждённый профиль в оперативном/дисковом кэше.
-    # Это позволяет открыть баланс без повторной выгрузки всех водителей парка.
     driver = None
     cached_driver = None
-    cached_fresh = False
-    disk_all = _read_json(DRIVERS_CACHE_FILE, {})
-    if not isinstance(disk_all, dict):
-        disk_all = {}
 
-    for configured_park in PARKS_CONFIG:
-        park_id = str(configured_park.get("park_id") or "")
-        if saved_park_id and park_id != saved_park_id:
-            continue
+    # Профиль, уже привязанный при проверке собственного номера, кешируется отдельно от полного списка парка.
+    if saved_driver_id and saved_park_id:
+        profile_cache_key = f"{saved_park_id}:{saved_driver_id}"
+        cached_entry = MINIAPP_DRIVER_PROFILE_CACHE.get(profile_cache_key)
+        if isinstance(cached_entry, dict) and isinstance(cached_entry.get("data"), dict):
+            cached_driver = cached_entry["data"]
+            cache_age = time.time() - float(cached_entry.get("ts") or 0)
+            if not refresh_profile and 0 <= cache_age < MINIAPP_DRIVER_PROFILE_TTL_SEC:
+                driver = cached_driver
 
-        mem_entry = DRIVERS_CACHE.get(park_id) or {}
-        mem_profiles = mem_entry.get("data") if isinstance(mem_entry, dict) else None
-        disk_entry = disk_all.get(park_id) if isinstance(disk_all.get(park_id), dict) else {}
-        disk_profiles = disk_entry.get("profiles") if isinstance(disk_entry.get("profiles"), list) else []
+        if driver is None:
+            park = get_park_by_id(saved_park_id)
+            try:
+                fresh_driver = await asyncio.wait_for(
+                    _fetch_driver_profile_by_id(session, park, saved_driver_id, phone),
+                    timeout=13,
+                )
+                if fresh_driver:
+                    driver = fresh_driver
+                    MINIAPP_DRIVER_PROFILE_CACHE[profile_cache_key] = {
+                        "ts": time.time(),
+                        "data": fresh_driver,
+                    }
+                    logger.info("Mini App: свежий профиль получен по ID driver=%s", saved_driver_id)
+            except Exception as exc:
+                logger.warning(
+                    "Mini App: не удалось обновить профиль по ID driver=%s error=%s",
+                    saved_driver_id, type(exc).__name__,
+                )
+            if driver is None and cached_driver is not None:
+                driver = cached_driver
+                logger.warning("Mini App: используем сохранённый профиль driver=%s", saved_driver_id)
 
-        profiles_source = mem_profiles if isinstance(mem_profiles, list) and mem_profiles else disk_profiles
-        if not profiles_source:
-            continue
-
-        matched = _extract_matches_in_park(configured_park, profiles_source, phone)
-        candidate = next(
-            (
-                item for item in matched
-                if saved_driver_id and str(item.get("id") or "") == saved_driver_id
-            ),
-            None,
-        )
-        if candidate is None and not saved_driver_id and matched:
-            candidate = matched[0]
-        if candidate is None:
-            continue
-
-        cached_driver = candidate
-        if isinstance(mem_profiles, list) and mem_profiles:
-            age = time.monotonic() - float(mem_entry.get("ts") or 0)
-            cached_fresh = 0 <= age < DRIVERS_TTL_SEC
-        else:
-            age = time.time() - float(disk_entry.get("updated_at") or 0)
-            cached_fresh = 0 <= age < DRIVERS_TTL_SEC
-        if cached_fresh:
-            driver = candidate
-        break
-
+    # Резервный путь нужен для старых записей без driver_id или после смены профиля.
     if driver is None:
         try:
             profiles = await asyncio.wait_for(
@@ -7941,48 +8064,44 @@ async def _miniapp_context(request: web.Request) -> tuple[str, dict[str, Any], d
                 timeout=12,
             )
         except Exception as exc:
-            if cached_driver is not None:
-                logger.warning(
-                    "Mini App: Fleet API недоступен, используем сохранённый профиль chat_id=%s error=%s",
-                    chat_id, type(exc).__name__,
-                )
-                driver = cached_driver
-            else:
-                logger.warning(
-                    "Mini App: не удалось проверить профиль chat_id=%s error=%s",
-                    chat_id, type(exc).__name__,
-                )
-                raise MiniAppRequestError(
-                    503,
-                    "fleet_unavailable",
-                    "База парка отвечает слишком долго. Попробуй обновить кабинет чуть позже.",
-                )
-        else:
-            if not profiles:
-                if cached_driver is not None:
-                    driver = cached_driver
-                else:
-                    raise MiniAppRequestError(
-                        404,
-                        "profile_not_found",
-                        "Не удалось найти профиль по подтверждённому номеру. Проверь номер в Яндекс Про или напиши в поддержку.",
-                    )
-            else:
-                driver = next(
-                    (
-                        item for item in profiles
-                        if saved_driver_id and str(item.get("id") or "") == saved_driver_id
-                        and (not saved_park_id or str(item.get("park_id") or "") == saved_park_id)
-                    ),
-                    None,
-                )
-                if driver is None and saved_park_id:
-                    driver = next(
-                        (item for item in profiles if str(item.get("park_id") or "") == saved_park_id),
-                        None,
-                    )
-                if driver is None:
-                    driver = profiles[0]
+            logger.warning(
+                "Mini App: не удалось найти профиль по подтверждённому номеру chat_id=%s error=%s",
+                chat_id, type(exc).__name__,
+            )
+            raise MiniAppRequestError(
+                503,
+                "fleet_unavailable",
+                "База парка отвечает слишком долго. Попробуй обновить кабинет чуть позже.",
+            )
+
+        if not profiles:
+            raise MiniAppRequestError(
+                404,
+                "profile_not_found",
+                "Не удалось найти профиль по подтверждённому номеру. Проверь номер в Яндекс Про или напиши в поддержку.",
+            )
+
+        driver = next(
+            (
+                item for item in profiles
+                if saved_driver_id and str(item.get("id") or "") == saved_driver_id
+                and (not saved_park_id or str(item.get("park_id") or "") == saved_park_id)
+            ),
+            None,
+        )
+        if driver is None and saved_park_id:
+            driver = next(
+                (item for item in profiles if str(item.get("park_id") or "") == saved_park_id),
+                None,
+            )
+        if driver is None:
+            driver = profiles[0]
+
+        profile_cache_key = f"{driver.get('park_id')}:{driver.get('id')}"
+        MINIAPP_DRIVER_PROFILE_CACHE[profile_cache_key] = {
+            "ts": time.time(),
+            "data": driver,
+        }
 
     save_user_session(
         chat_id,
@@ -7992,6 +8111,8 @@ async def _miniapp_context(request: web.Request) -> tuple[str, dict[str, Any], d
     )
     park = get_park_by_id(str(driver["park_id"]))
     return chat_id, telegram_user, user_record, driver, park, session, payload
+
+
 
 
 def _miniapp_error_response(exc: MiniAppRequestError) -> web.Response:
@@ -8029,7 +8150,9 @@ async def handle_miniapp_js(request: web.Request) -> web.Response:
 async def handle_miniapp_bootstrap(request: web.Request) -> web.Response:
     logger.info("Mini App bootstrap: запрос получен")
     try:
-        chat_id, telegram_user, user_record, driver, park, session, _request_payload = await _miniapp_context(request)
+        chat_id, telegram_user, user_record, driver, park, session, _request_payload = await _miniapp_context(
+            request, refresh_profile=True
+        )
         del telegram_user, user_record, park, session
 
         latest_user_record = get_user_record(chat_id)
@@ -8106,7 +8229,7 @@ async def handle_miniapp_stats(request: web.Request) -> web.Response:
         driver_id = str(driver["id"])
 
         income_task = asyncio.create_task(
-            _get_driver_income(session, park, driver_id, force_refresh=False)
+            _get_driver_income(session, park, driver_id, force_refresh=True)
         )
         stats_task = asyncio.create_task(
             _get_driver_orders_stats(
@@ -8114,10 +8237,10 @@ async def handle_miniapp_stats(request: web.Request) -> web.Response:
                 park,
                 driver_id,
                 goal_start_dt=get_goal_start_dt(chat_id),
-                force_refresh=False,
+                force_refresh=True,
             )
         )
-        done, pending = await asyncio.wait({income_task, stats_task}, timeout=22)
+        done, pending = await asyncio.wait({income_task, stats_task}, timeout=27)
         for task in pending:
             task.cancel()
         if pending:
@@ -8243,9 +8366,9 @@ async def handle_miniapp_adjustments(request: web.Request) -> web.Response:
         try:
             items = await asyncio.wait_for(
                 _get_driver_adjustments_list(
-                    session, park, str(driver["id"]), force_refresh=False
+                    session, park, str(driver["id"]), force_refresh=True
                 ),
-                timeout=18,
+                timeout=24,
             )
         except asyncio.TimeoutError:
             logger.warning("Mini App adjustments: timeout driver=%s", driver.get("id"))
