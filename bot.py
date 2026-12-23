@@ -3797,29 +3797,24 @@ async def _get_driver_orders_stats(
         current_month_key = current_month_start_local.strftime("%Y-%m")
         goal_end = goal_start_dt + timedelta(days=GOAL_DAYS)
 
-        try:
-            previous_orders, current_orders = await asyncio.gather(
-                _get_cached_driver_month_orders(
-                    session, park, driver_id,
-                    previous_month_start_local, previous_month_end_local,
-                    now, force_refresh=False,
-                ),
-                _get_cached_driver_month_orders(
-                    session, park, driver_id,
-                    current_month_start_local, next_month_start_local,
-                    now, force_refresh=force_refresh,
-                ),
-            )
-            orders_by_id: dict[str, dict[str, Any]] = {}
-            for order in previous_orders + current_orders:
-                oid = str(order.get("id") or "").strip()
-                if not oid:
-                    raw = json.dumps(order, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
-                    oid = "hash:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
-                orders_by_id[oid] = order
-            orders = list(orders_by_id.values())
-        except Exception as exc:
-            logger.warning("orders/list ошибка для %s: %s", driver_id, exc)
+        previous_result, current_result = await asyncio.gather(
+            _get_cached_driver_month_orders(
+                session, park, driver_id,
+                previous_month_start_local, previous_month_end_local,
+                now, force_refresh=False,
+            ),
+            _get_cached_driver_month_orders(
+                session, park, driver_id,
+                current_month_start_local, next_month_start_local,
+                now, force_refresh=force_refresh,
+            ),
+            return_exceptions=True,
+        )
+        previous_available = not isinstance(previous_result, BaseException)
+        current_available = not isinstance(current_result, BaseException)
+        if not current_available:
+            exc = current_result
+            logger.warning("orders/list текущего месяца ошибка для %s: %s", driver_id, type(exc).__name__)
             if cached and cached.get("data", {}).get("ok"):
                 stale_data = dict(cached["data"])
                 stale_data["stale"] = True
@@ -3836,6 +3831,23 @@ async def _get_driver_orders_stats(
                 "periods": _empty_periods(),
                 "monthly": {},
             }
+
+        previous_orders = previous_result if previous_available else []
+        current_orders = current_result
+        if not previous_available:
+            logger.warning(
+                "orders/list предыдущего месяца временно недоступен driver=%s error=%s",
+                driver_id, type(previous_result).__name__,
+            )
+
+        orders_by_id: dict[str, dict[str, Any]] = {}
+        for order in previous_orders + current_orders:
+            oid = str(order.get("id") or "").strip()
+            if not oid:
+                raw = json.dumps(order, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+                oid = "hash:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+            orders_by_id[oid] = order
+        orders = list(orders_by_id.values())
 
         starts = {"day": day_start, "week": week_ago, "month": month_ago}
         agg = _empty_periods()
@@ -3931,17 +3943,28 @@ async def _get_driver_orders_stats(
         previous_cache_key = f"{park['park_id']}:{driver_id}:{previous_month_key}"
         current_cache_key = f"{park['park_id']}:{driver_id}:{current_month_key}"
         monthly_stale = {
-            previous_month_key: bool((DRIVER_MONTH_ORDERS_CACHE.get(previous_cache_key) or {}).get("stale", False)),
+            previous_month_key: (
+                not previous_available
+                or bool((DRIVER_MONTH_ORDERS_CACHE.get(previous_cache_key) or {}).get("stale", False))
+            ),
             current_month_key: bool((DRIVER_MONTH_ORDERS_CACHE.get(current_cache_key) or {}).get("stale", False)),
         }
+        monthly_collected = {
+            previous_month_key: previous_available,
+            current_month_key: current_available,
+        }
         monthly_result = {
-            month_key: dict(month_item, stale=monthly_stale.get(month_key, False))
+            month_key: dict(
+                month_item,
+                stale=monthly_stale.get(month_key, False),
+                collected=monthly_collected.get(month_key, False),
+            )
             for month_key, month_item in monthly_agg.items()
         }
 
         result = {
             "ok": True,
-            "stale": False,
+            "stale": any(monthly_stale.values()),
             "error": "",
             "completed_7d": agg["week"]["orders"],
             "completed_goal": completed_goal,
@@ -3988,7 +4011,7 @@ def _store_monthly_courier_summaries(
         previous = MONTHLY_COURIER_SUMMARIES.get(cache_key, {})
         record = dict(previous) if isinstance(previous, dict) else {}
 
-        if stats.get("ok"):
+        if stats.get("ok") and order_data.get("collected", True):
             record.update({
                 "orders": int(order_data.get("orders") or 0),
                 "order_amount_rub": round(_safe_float(order_data.get("order_amount")), 2),
