@@ -76,6 +76,8 @@ CREATE TABLE IF NOT EXISTS fleet_courier_sync_state (
     next_sync_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     lease_until TIMESTAMPTZ,
     last_sync_at TIMESTAMPTZ,
+    last_orders_sync_at TIMESTAMPTZ,
+    last_transactions_sync_at TIMESTAMPTZ,
     fail_count INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -90,3 +92,14 @@ CREATE INDEX IF NOT EXISTS idx_fleet_sync_due
     ON fleet_courier_sync_state (next_sync_at, lease_until);
 CREATE INDEX IF NOT EXISTS idx_fleet_monthly_driver_month
     ON fleet_courier_monthly_summaries (park_id, driver_id, month DESC);
+
+ALTER TABLE fleet_courier_sync_state
+    ADD COLUMN IF NOT EXISTS last_orders_sync_at TIMESTAMPTZ;
+
+ALTER TABLE fleet_courier_sync_state
+    ADD COLUMN IF NOT EXISTS last_transactions_sync_at TIMESTAMPTZ;
+
+CREATE TABLE IF NOT EXISTS fleet_schema_migrations (
+    migration_key TEXT PRIMARY KEY,
+    completed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
