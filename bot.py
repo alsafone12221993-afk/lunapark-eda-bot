@@ -39,7 +39,7 @@ WAZZUP_PUBLIC_URL = os.getenv("WAZZUP_PUBLIC_URL", "").strip().rstrip("/")
 WAZZUP_WEBHOOKS_API_URL = "https://api.wazzup24.com/v3/webhooks"
 AMOCRM_WEBHOOK_SECRET = os.getenv("AMOCRM_WEBHOOK_SECRET", "").strip()
 PORT = int(os.getenv("PORT", "8080"))
-MINI_APP_URL = os.getenv("MINI_APP_URL", "").strip().rstrip("/")
+MINI_APP_URL = (os.getenv("MINI_APP_URL", "").strip() or (f"{WAZZUP_PUBLIC_URL}/miniapp" if WAZZUP_PUBLIC_URL else "")).rstrip("/")
 MINI_APP_MAX_INIT_AGE_SEC = max(60, int(os.getenv("MINI_APP_MAX_INIT_AGE_SEC", "86400")))
 
 YANDEX_API_KEY = os.getenv("YANDEX_API_KEY", "").strip()
@@ -7863,7 +7863,7 @@ async def _miniapp_context(request: web.Request) -> tuple[str, dict[str, Any], d
         )
 
     bound_owner = get_phone_bound_owner(phone)
-    if bound_owner and str(bound_owner) != chat_id and not is_admin_user(chat_id, chat_id):
+    if bound_owner and str(bound_owner) != chat_id:
         raise MiniAppRequestError(
             403,
             "profile_not_linked",
@@ -7904,13 +7904,6 @@ async def _miniapp_context(request: web.Request) -> tuple[str, dict[str, Any], d
         phone=phone,
         park_id=str(driver.get("park_id") or ""),
         driver_id=str(driver.get("id") or ""),
-        username=str(telegram_user.get("username") or ""),
-        full_name=" ".join(
-            part for part in (
-                str(telegram_user.get("first_name") or ""),
-                str(telegram_user.get("last_name") or ""),
-            ) if part
-        ),
     )
     park = get_park_by_id(str(driver["park_id"]))
     return chat_id, telegram_user, user_record, driver, park, session
