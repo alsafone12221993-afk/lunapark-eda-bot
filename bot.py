@@ -9128,8 +9128,37 @@ async def _miniapp_context(
                     "Mini App: не удалось обновить профиль по ID driver=%s error=%s",
                     saved_driver_id, type(exc).__name__,
                 )
+            if driver is None and cached_driver is None and _POSTGRES_POOL is not None:
+                try:
+                    stored_profile = await _POSTGRES_POOL.fetchval(
+                        """
+                        SELECT profile_payload
+                        FROM fleet_couriers
+                        WHERE park_id=$1 AND driver_id=$2
+                        """,
+                        saved_park_id, saved_driver_id,
+                    )
+                    if isinstance(stored_profile, str):
+                        stored_profile = json.loads(stored_profile)
+                    if (
+                        isinstance(stored_profile, dict)
+                        and normalize_phone(str(stored_profile.get("phone") or "")) == phone
+                    ):
+                        cached_driver = dict(stored_profile)
+                        cached_driver["data_stale"] = True
+                        MINIAPP_DRIVER_PROFILE_CACHE[profile_cache_key] = {
+                            "ts": time.time() - MINIAPP_DRIVER_PROFILE_TTL_SEC - 1,
+                            "data": cached_driver,
+                        }
+                except Exception as db_exc:
+                    logger.warning(
+                        "Mini App: сохранённый профиль PostgreSQL недоступен driver=%s error=%s",
+                        saved_driver_id, type(db_exc).__name__,
+                    )
+
             if driver is None and cached_driver is not None:
-                driver = cached_driver
+                driver = dict(cached_driver)
+                driver["data_stale"] = True
                 logger.warning("Mini App: используем сохранённый профиль driver=%s", saved_driver_id)
 
     # Резервный путь нужен для старых записей без driver_id или после смены профиля.
@@ -9227,7 +9256,7 @@ async def handle_miniapp_bootstrap(request: web.Request) -> web.Response:
     logger.info("Mini App bootstrap: запрос получен")
     try:
         chat_id, telegram_user, user_record, driver, park, session, _request_payload = await _miniapp_context(
-            request, refresh_profile=True
+            request, refresh_profile=False
         )
         del telegram_user, user_record, park, session
 
@@ -9276,7 +9305,7 @@ async def handle_miniapp_bootstrap(request: web.Request) -> web.Response:
                 "study": LUNAPARK_STUDY_URL,
                 "support_phone_raw": re.sub(r"\D", "", SUPPORT_PHONE_DISPLAY),
             },
-            "data_stale": False,
+            "data_stale": bool(driver.get("data_stale")),
             "warnings": [],
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
@@ -9306,7 +9335,7 @@ async def handle_miniapp_stats(request: web.Request) -> web.Response:
         await _hydrate_courier_cache_from_postgres(park, driver_id)
 
         income_task = asyncio.create_task(
-            _get_driver_income(session, park, driver_id, force_refresh=True)
+            _get_driver_income(session, park, driver_id, force_refresh=False)
         )
         stats_task = asyncio.create_task(
             _get_driver_orders_stats(
@@ -9314,7 +9343,7 @@ async def handle_miniapp_stats(request: web.Request) -> web.Response:
                 park,
                 driver_id,
                 goal_start_dt=get_goal_start_dt(chat_id),
-                force_refresh=True,
+                force_refresh=False,
             )
         )
         done, pending = await asyncio.wait({income_task, stats_task}, timeout=55)
@@ -9533,7 +9562,7 @@ async def handle_miniapp_adjustments(request: web.Request) -> web.Response:
         try:
             items = await asyncio.wait_for(
                 _get_driver_adjustments_list(
-                    session, park, str(driver["id"]), force_refresh=True
+                    session, park, str(driver["id"]), force_refresh=False
                 ),
                 timeout=24,
             )
