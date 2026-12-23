@@ -1028,7 +1028,7 @@ async def _refresh_fleet_courier_roster(force: bool = False) -> None:
                         ON CONFLICT (park_id, driver_id) DO UPDATE SET
                             telegram_id = EXCLUDED.telegram_id,
                             phone = EXCLUDED.phone,
-                            work_status = EXCLUDED.work_status,
+                            work_status = COALESCE(NULLIF(EXCLUDED.work_status, ''), fleet_courier_sync_state.work_status),
                             next_sync_at = CASE
                                 WHEN EXCLUDED.last_seen_at IS DISTINCT FROM fleet_courier_sync_state.last_seen_at
                                 THEN LEAST(fleet_courier_sync_state.next_sync_at, NOW())
@@ -1060,7 +1060,7 @@ async def _refresh_fleet_courier_roster(force: bool = False) -> None:
                     "driver_id": item["driver_id"],
                     "telegram_id": item["telegram_id"],
                     "phone": item["phone"],
-                    "work_status": item["work_status"],
+                    "work_status": item["work_status"] or state.get("work_status", ""),
                     "last_seen_at": new_seen.isoformat() if new_seen else None,
                 })
                 FLEET_SYNC_STATE_CACHE[key] = state
