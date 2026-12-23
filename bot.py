@@ -676,8 +676,15 @@ async def _init_postgres_cache() -> bool:
             logger.info("PostgreSQL: сохранённая копия Fleet cache не найдена; выполняется первичная миграция JSON")
             await _persist_fleet_cache_to_postgres()
         # Важно: загружаем глобальные кэши только после восстановления БД.
-        for cache in (INCOME_CACHE, DRIVER_FINES_CACHE, DRIVER_TRANSACTIONS_CACHE,
-                      PARK_TRANSACTIONS_CACHE, PARK_ORDERS_CACHE):
+        for cache in (
+            INCOME_CACHE,
+            DRIVER_FINES_CACHE,
+            DRIVER_TRANSACTIONS_CACHE,
+            PARK_TRANSACTIONS_CACHE,
+            PARK_ORDERS_CACHE,
+            DRIVER_MONTH_ORDERS_CACHE,
+            MONTHLY_COURIER_SUMMARIES,
+        ):
             cache.clear()
         ADMIN_ORDERS_CACHE["ts"] = 0.0
         ADMIN_ORDERS_CACHE["data"] = None
