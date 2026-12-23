@@ -1075,8 +1075,8 @@ async def _claim_fleet_sync_job() -> dict[str, Any] | None:
                     ORDER BY
                         CASE WHEN last_seen_at >= NOW() - INTERVAL '2 hours' THEN 0 ELSE 1 END,
                         next_sync_at ASC
-                    FOR UPDATE SKIP LOCKED
                     LIMIT 1
+                    FOR UPDATE SKIP LOCKED
                 )
                 UPDATE fleet_courier_sync_state AS state
                 SET lease_until = NOW() + ($1 * INTERVAL '1 second'),
