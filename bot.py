@@ -1029,7 +1029,6 @@ async def _init_postgres_cache_impl() -> bool:
     global _POSTGRES_POOL
     if _POSTGRES_POOL is not None:
         return True
-    local_snapshot = _read_json(FLEET_CACHE_FILE, {})
     if not DATABASE_URL:
         logger.warning("DATABASE_URL не задан: PostgreSQL отключён, используется локальный JSON-кэш")
         _load_fleet_response_cache()
@@ -1072,6 +1071,8 @@ async def _init_postgres_cache_impl() -> bool:
         stage = "postgres_restore_cache"
         if stored:
             database_snapshot = json.loads(stored)
+            # Read immediately before merge so writes made during the reconnect attempt are included.
+            local_snapshot = _read_json(FLEET_CACHE_FILE, {})
             merged_snapshot = _merge_fleet_cache_payloads(database_snapshot, local_snapshot)
             _write_json(FLEET_CACHE_FILE, merged_snapshot)
             logger.info(
@@ -1887,15 +1888,24 @@ async def _get_fleet_http_session(fallback: aiohttp.ClientSession | None = None)
     return _FLEET_HTTP_SESSION
 
 
-async def _reset_fleet_http_session(expected_session: aiohttp.ClientSession) -> None:
-    """Drops a broken keep-alive pool so the next retry resolves DNS and opens a fresh connection."""
+async def _recover_fleet_http_session(expected_session: aiohttp.ClientSession) -> None:
+    """Refreshes DNS and only replaces the shared session when no other Fleet request is using it."""
     global _FLEET_HTTP_SESSION
     async with _FLEET_HTTP_SESSION_LOCK:
-        if _FLEET_HTTP_SESSION is not expected_session:
+        if _FLEET_HTTP_SESSION is not expected_session or expected_session.closed:
+            return
+        async with FLEET_METRICS_LOCK:
+            active_requests = sum(int(item.get("active") or 0) for item in FLEET_REQUEST_METRICS.values())
+        connector = expected_session.connector
+        if connector is not None:
+            try:
+                connector.clear_dns_cache()
+            except Exception:
+                logger.debug("Fleet DNS cache clear failed", exc_info=True)
+        if active_requests:
             return
         _FLEET_HTTP_SESSION = None
-        if not expected_session.closed:
-            await expected_session.close()
+        await expected_session.close()
 
 
 async def _close_fleet_http_session() -> None:
@@ -4721,7 +4731,7 @@ async def _post_fleet_with_retry(
             )
             if isinstance(exc, (aiohttp.ClientConnectorError, aiohttp.ServerDisconnectedError, aiohttp.ClientOSError)):
                 try:
-                    await _reset_fleet_http_session(http_session)
+                    await _recover_fleet_http_session(http_session)
                     http_session = await _get_fleet_http_session()
                 except Exception:
                     logger.debug("Fleet HTTP session reset failed", exc_info=True)
