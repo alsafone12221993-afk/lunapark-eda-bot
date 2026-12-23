@@ -691,6 +691,8 @@ FLEET_RELIABILITY_DDL = (
         next_sync_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         lease_until TIMESTAMPTZ,
         last_sync_at TIMESTAMPTZ,
+        last_orders_sync_at TIMESTAMPTZ,
+        last_transactions_sync_at TIMESTAMPTZ,
         fail_count INTEGER NOT NULL DEFAULT 0,
         last_error TEXT,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -699,6 +701,8 @@ FLEET_RELIABILITY_DDL = (
     """,
     "CREATE INDEX IF NOT EXISTS idx_fleet_orders_driver_ended ON fleet_courier_orders (park_id, driver_id, ended_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_fleet_transactions_driver_event ON fleet_courier_transactions (park_id, driver_id, event_at DESC)",
+    "ALTER TABLE fleet_courier_sync_state ADD COLUMN IF NOT EXISTS last_orders_sync_at TIMESTAMPTZ",
+    "ALTER TABLE fleet_courier_sync_state ADD COLUMN IF NOT EXISTS last_transactions_sync_at TIMESTAMPTZ",
     "CREATE INDEX IF NOT EXISTS idx_fleet_sync_due ON fleet_courier_sync_state (next_sync_at, lease_until)",
     "CREATE INDEX IF NOT EXISTS idx_fleet_monthly_driver_month ON fleet_courier_monthly_summaries (park_id, driver_id, month DESC)",
     """
@@ -1401,22 +1405,31 @@ async def _hydrate_courier_cache_from_postgres(
             """,
             park_id, driver_id,
         )
-        if rows:
-            transactions = []
-            for row in rows:
-                payload = row["payload"]
-                if isinstance(payload, str):
-                    try:
-                        payload = json.loads(payload)
-                    except ValueError:
-                        payload = None
-                if isinstance(payload, dict):
-                    transactions.append(payload)
+        transactions = []
+        for row in rows:
+            payload = row["payload"]
+            if isinstance(payload, str):
+                try:
+                    payload = json.loads(payload)
+                except ValueError:
+                    payload = None
+            if isinstance(payload, dict):
+                transactions.append(payload)
+        sync_stamp = await _POSTGRES_POOL.fetchval(
+            """
+            SELECT last_transactions_sync_at
+            FROM fleet_courier_sync_state
+            WHERE park_id=$1 AND driver_id=$2
+            """,
+            park_id, driver_id,
+        )
+        if rows or sync_stamp:
+            last_full_sync = sync_stamp.timestamp() if sync_stamp else now_ts
             DRIVER_TRANSACTIONS_CACHE[cache_key] = {
                 "month": datetime.now(MSK_TZ).strftime("%Y-%m"),
                 "updated_at": now_ts - TRANSACTION_CACHE_TTL_SEC - 1,
                 "stale": False,
-                "last_full_sync": now_ts,
+                "last_full_sync": last_full_sync,
                 "items": transactions,
             }
 
@@ -1454,16 +1467,30 @@ async def _hydrate_courier_cache_from_postgres(
                     payload = None
             if isinstance(payload, dict):
                 orders.append(payload)
-        # Mark the saved snapshot as complete to avoid a full-month re-download;
-        # the current month still refreshes its most recent 48 hours.
-        month_end_utc = month_end.astimezone(timezone.utc)
-        DRIVER_MONTH_ORDERS_CACHE[month_cache_key] = {
-            "month": month_key,
-            "updated_at": now_ts - MONTH_ORDER_CACHE_TTL_SEC - 1,
-            "last_full_sync": min(now_ts, month_end_utc.timestamp()) if month_end_utc <= now_utc else now_ts,
-            "stale": False,
-            "items": orders,
-        }
+        sync_stamp = await _POSTGRES_POOL.fetchval(
+            """
+            SELECT last_orders_sync_at
+            FROM fleet_courier_sync_state
+            WHERE park_id=$1 AND driver_id=$2
+            """,
+            park_id, driver_id,
+        )
+        if rows or sync_stamp:
+            # A successful orders sync may legitimately contain zero orders;
+            # the separate sync timestamp preserves that empty snapshot.
+            month_end_utc = month_end.astimezone(timezone.utc)
+            last_full_sync = (
+                month_end_utc.timestamp()
+                if month_end_utc <= now_utc
+                else (sync_stamp.timestamp() if sync_stamp else now_ts)
+            )
+            DRIVER_MONTH_ORDERS_CACHE[month_cache_key] = {
+                "month": month_key,
+                "updated_at": now_ts - MONTH_ORDER_CACHE_TTL_SEC - 1,
+                "last_full_sync": last_full_sync,
+                "stale": False,
+                "items": orders,
+            }
 
     summary_rows = await _POSTGRES_POOL.fetch(
         """
