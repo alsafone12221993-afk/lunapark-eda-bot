@@ -5750,20 +5750,15 @@ async def show_courier_2026_summary(chat_id: int | str, driver: dict[str, Any]) 
 
 
 async def show_courier_income(chat_id: int | str, driver: dict[str, Any]) -> None:
-    await send_ephemeral_text(chat_id, "⏳ Секунду, собираю твой доход…", ttl_sec=20)
-    park = get_park_by_id(driver["park_id"])
-    try:
-        async with aiohttp.ClientSession() as session:
-            inc = await _get_driver_income(session, park, driver["id"], force_refresh=False)
-    except Exception:
-        logger.exception("Не удалось загрузить доход курьера %s", driver.get("id"))
-        await tg_send_text(
-            chat_id,
-            "Не получилось загрузить доход. Попробуй чуть позже или напиши в поддержку 💬",
-            reply_markup=_support_inline_kb(),
-        )
-        return
-    await tg_send_text(chat_id, _build_income_text(inc))
+    # Кнопка «Доход в парке» показывает только баланс из профиля Fleet API.
+    # Подробные периоды, заказы, заработок и расстояние доступны в «Моя статистика».
+    balance = _safe_float(driver.get("balance"))
+    text = (
+        "💰 ТВОЙ ТЕКУЩИЙ БАЛАНС В ПАРКЕ\n\n"
+        f"💳 { _fmt_rub(balance) }\n\n"
+        "Подробная информация о заказах и заработке — в разделе «📊 Моя статистика»."
+    )
+    await tg_send_text(chat_id, text, reply_markup=kb_courier_cabinet())
 
 
 async def show_courier_statistics(chat_id: int | str, driver: dict[str, Any]) -> None:
