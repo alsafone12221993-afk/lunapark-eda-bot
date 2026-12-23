@@ -4576,6 +4576,7 @@ async def _get_cached_driver_month_orders(
                 "stale": False,
                 "items": items,
             }
+            await _persist_courier_orders_to_postgres(park, driver_id, fresh)
 
             # Сырые заказы храним за последние два месяца; долгосрочные итоги
             # остаются отдельно в MONTHLY_COURIER_SUMMARIES.
@@ -6792,6 +6793,7 @@ async def _get_cached_driver_transactions(
                 "last_full_sync": now_ts if full_sync_due else last_full_sync,
                 "items": items,
             }
+            await _persist_courier_transactions_to_postgres(park, driver_id, fresh)
             _save_fleet_response_cache()
             logger.info(
                 "Fleet courier transactions cache: driver=%s fetched=%s total=%s full_sync=%s",
