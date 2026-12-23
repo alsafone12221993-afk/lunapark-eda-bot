@@ -155,7 +155,10 @@
     }
     if (state.data) {
       render();
+      // Подтягиваем статистику и доход сразу после открытия ЛК;
+      // баланс показываем до завершения более тяжёлых запросов.
       if (state.view === "stats") await loadStats(false);
+      else void loadStats(false);
     } else {
       renderError(state.error);
     }
@@ -223,10 +226,34 @@
       '</div><div class="metric-note">' + escapeHtml(note || "") + '</div></div>';
   }
 
+  function navigateBack() {
+    if (state.view === "adjustments") {
+      state.view = "home";
+    } else if (state.view === "guide") {
+      state.view = "help";
+    } else {
+      state.view = "home";
+    }
+    render();
+  }
+
+  function syncTelegramBackButton() {
+    if (!tg || !tg.BackButton) return;
+    const hasBack = state.view === "adjustments" || state.view === "guide";
+    try {
+      if (hasBack) tg.BackButton.show();
+      else tg.BackButton.hide();
+    } catch (_) {}
+  }
+
   function renderTopbar() {
+    const hasBack = state.view === "adjustments" || state.view === "guide";
+    const action = hasBack
+      ? '<button class="back-button" data-action="back" aria-label="Назад">← <span>Назад</span></button>'
+      : '<button class="icon-button" data-action="refresh" aria-label="Обновить">↻</button>';
     return '<div class="topbar"><div class="brand"><div class="brand-mark">Л</div><div>' +
       '<div class="brand-eyebrow">LUNAPARK</div><div class="brand-subtitle">Кабинет курьера</div></div></div>' +
-      '<button class="icon-button" data-action="refresh" aria-label="Обновить">↻</button></div>';
+      action + '</div>';
   }
 
   function renderHome() {
@@ -264,9 +291,13 @@
         '<div class="metric-grid">' + metric("Выполнено заказов", number(week.orders), "за последние 7 дней") +
         metric("Расстояние", number(week.km, 1) + " км", !stats.ok ? "временно нет данных" : (week.km_missing > 0 ? "не по всем заказам" : "по данным маршрутов")) + '</div></section>' +
         bonusHtml;
+    } else if (state.statsError) {
+      statsPreview = '<section class="section"><div class="section-head"><h2>Статистика и доход</h2><button class="section-link" data-tab="stats">Подробнее →</button></div>' +
+        '<div class="empty-state">Не удалось обновить показатели из Яндекс Про.<br>' +
+        '<button class="primary-button" data-action="load-stats">Повторить загрузку</button></div></section>';
     } else {
-      statsPreview = '<section class="section"><div class="section-head"><h2>Статистика и доход</h2><button class="section-link" data-tab="stats">Открыть →</button></div>' +
-        '<div class="empty-state">Подробные показатели загружаются отдельно, чтобы баланс открывался быстрее.</div></section>';
+      statsPreview = '<section class="section"><div class="section-head"><h2>Статистика и доход</h2><button class="section-link" data-tab="stats">Подробнее →</button></div>' +
+        '<div class="empty-state"><span class="loading-mark">↻</span><br>Обновляем заказы и операции по твоему профилю…</div></section>';
     }
 
     return renderTopbar() +
@@ -425,8 +456,9 @@
   }
 
   function renderAdjustments() {
+    const topbar = renderTopbar();
     if (state.adjustmentsLoading) {
-      return renderTopbar() + '<h1 class="view-title">Корректировки</h1><div class="empty-state">Загружаем данные…</div>';
+      return topbar + '<h1 class="view-title">Корректировки</h1><div class="empty-state"><span class="loading-mark">↻</span><br>Загружаем операции по твоему профилю…</div>';
     }
     const items = state.adjustments || [];
     let list = "";
@@ -435,11 +467,11 @@
     }
     if (state.adjustmentsError) {
       list = '<div class="empty-state">' + escapeHtml(state.adjustmentsError.message || "Не удалось загрузить корректировки.") +
-        '<button class="primary-button" data-action="adjustments">Повторить</button></div>';
+        '<button class="primary-button" data-action="adjustments">Повторить загрузку</button></div>';
     } else if (!items.length) {
-      list = '<div class="empty-state">Корректировок за доступный период не найдено.</div>';
+      list = '<div class="empty-state">За последние 60 дней корректировок не найдено.</div>';
     }
-    return renderTopbar() + '<div class="section-head"><h1 class="view-title">Корректировки</h1><button class="section-link" data-action="back">Назад</button></div>' +
+    return topbar + '<h1 class="view-title">Корректировки</h1>' +
       '<div class="adjustment-list">' + list + '</div><div class="footnote">Показываем последние доступные операции, которые парк относит к корректировкам.</div>';
   }
 
@@ -465,6 +497,7 @@
   }
 
   function render() {
+    syncTelegramBackButton();
     if (state.loading) { renderLoading(); return; }
     if (!state.data) { renderError(state.error || new Error("Не удалось загрузить данные.")); return; }
     let html = "";
@@ -543,13 +576,15 @@
       return;
     }
     if (control.dataset.action === "back") {
-      state.view = "home";
-      render();
+      navigateBack();
     }
   });
 
   if (tg && tg.onEvent) {
     tg.onEvent("themeChanged", applyDarkTheme);
+    if (tg.BackButton) {
+      tg.BackButton.onClick(navigateBack);
+    }
   }
   applyDarkTheme();
   loadDashboard();
