@@ -33,12 +33,17 @@ jobs:
           DATA_DIR: ${{ runner.temp }}/lunapark-fleet-sync-tests
         run: python -m unittest discover -s tests -v
       - name: Check Mini App JavaScript
-        run: node --check miniapp/app.js
+        run: |
+          node --check miniapp/app.js
+          node --check miniapp/admin.js
       - name: Check Mini App assets
         run: |
           test -s miniapp/index.html
           test -s miniapp/app.css
           test -s miniapp/app.js
+          test -s miniapp/admin.html
+          test -s miniapp/admin.css
+          test -s miniapp/admin.js
           test -s migrations/001_fleet_reliability.sql
           test -s tests/test_fleet_reliability.py
           test -s tests/test_repository_contracts.py
