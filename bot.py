@@ -985,11 +985,6 @@ def kb_edit_field_choice(data: dict[str, Any]) -> dict[str, Any]:
 
 def kb_courier_cabinet(show_bonus: bool = True) -> dict[str, Any]:
     rows: list[list[str | dict[str, Any]]] = []
-    # Web App keyboard button is only sent through the direct Telegram transport.
-    # In Wazzup mode the Telegram menu button remains the Mini App entry point.
-    if MINI_APP_URL and not WAZZUP_ENABLED:
-        rows.append([{"text": "📱 Личный кабинет", "web_app": {"url": MINI_APP_URL}}])
-
     if show_bonus:
         rows.extend([
             ["📊 Моя статистика", "🎁 Бонус"],
@@ -5275,6 +5270,19 @@ async def show_courier_welcome(chat_id: int | str, driver: dict[str, Any]) -> No
         tpl.format(name=first_name, bonus_part=bonus_part),
         reply_markup=kb_courier_cabinet(show_bonus=show_bonus),
     )
+    # Inline Web App buttons and the bot menu button provide signed initData.
+    # Do not use KeyboardButton.web_app here: that launch mode is intended for sendData
+    # and does not provide the same initData contract needed by this authenticated cabinet.
+    if MINI_APP_URL and not WAZZUP_ENABLED:
+        await tg_send_text(
+            chat_id,
+            "📱 Открой личный кабинет: здесь твой баланс, доход, статистика, профиль и помощь.",
+            reply_markup={
+                "inline_keyboard": [[
+                    {"text": "Открыть личный кабинет", "web_app": {"url": MINI_APP_URL}}
+                ]]
+            },
+        )
 
 
 def _support_inline_kb() -> dict[str, Any]:
