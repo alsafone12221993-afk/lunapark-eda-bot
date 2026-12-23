@@ -9306,6 +9306,7 @@ async def handle_miniapp_stats(request: web.Request) -> web.Response:
     try:
         chat_id, _telegram_user, _user_record, driver, park, session, _request_payload = await _miniapp_context(request)
         driver_id = str(driver["id"])
+        await _hydrate_courier_cache_from_postgres(park, driver_id)
 
         income_task = asyncio.create_task(
             _get_driver_income(session, park, driver_id, force_refresh=True)
@@ -9531,6 +9532,7 @@ async def handle_miniapp_monthly_history(request: web.Request) -> web.Response:
 async def handle_miniapp_adjustments(request: web.Request) -> web.Response:
     try:
         _chat_id, _telegram_user, _user_record, driver, park, session, _request_payload = await _miniapp_context(request)
+        await _hydrate_courier_cache_from_postgres(park, str(driver["id"]))
         try:
             items = await asyncio.wait_for(
                 _get_driver_adjustments_list(
@@ -9685,6 +9687,7 @@ async def _sync_one_registered_courier(job: dict[str, Any]) -> dict[str, Any]:
         "ts": time.time(),
         "data": driver,
     }
+    await _hydrate_courier_cache_from_postgres(park, driver_id)
 
     income_task = asyncio.create_task(
         _get_driver_income(session, park, driver_id, force_refresh=False)
