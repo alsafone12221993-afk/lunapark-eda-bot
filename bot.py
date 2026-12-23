@@ -3816,7 +3816,6 @@ async def _get_driver_adjustments_list_refresh(
         "парк",
         "бонус",
         "чаев",
-        "заказ",
     )
     adjustment_words = (
         "корректиров",
