@@ -37,5 +37,15 @@ jobs:
           grep -q 'handle_miniapp_ask' bot.py
           grep -q 'Открой личный кабинет: здесь твой баланс' bot.py
           grep -q 'Открыть личный кабинет' bot.py
-          grep -q 'initialView' miniapp/app.js
+          ! grep -q 'Выбери раздел личного кабинета' bot.py
+          grep -q 'cabinet_back_start' bot.py
+          grep -q '_fetch_driver_profile_by_id' bot.py
+          grep -q '/v2/parks/driver-profiles/transactions/list' bot.py
+          grep -q 'MINIAPP_DRIVER_PROFILE_CACHE' bot.py
+          grep -q 'void loadStats(false)' miniapp/app.js
+          grep -q 'tg.BackButton.onClick' miniapp/app.js
+          grep -q 'data-action="back"' miniapp/app.js
+          grep -q 'Instrument Serif' miniapp/app.css
+          grep -q 'DM Mono' miniapp/app.css
+          grep -q 'Manrope' miniapp/index.html
           ! grep -qi 'итоги 2026' bot.py
