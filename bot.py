@@ -1019,6 +1019,11 @@ async def _refresh_fleet_courier_roster(force: bool = False) -> None:
                             telegram_id = EXCLUDED.telegram_id,
                             phone = EXCLUDED.phone,
                             work_status = EXCLUDED.work_status,
+                            next_sync_at = CASE
+                                WHEN EXCLUDED.last_seen_at IS DISTINCT FROM fleet_courier_sync_state.last_seen_at
+                                THEN LEAST(fleet_courier_sync_state.next_sync_at, NOW())
+                                ELSE fleet_courier_sync_state.next_sync_at
+                            END,
                             last_seen_at = EXCLUDED.last_seen_at,
                             updated_at = NOW()
                         """,
@@ -9410,13 +9415,20 @@ async def _miniapp_context(
             "data": driver,
         }
 
-    save_user_session(
-        chat_id,
-        phone=phone,
-        park_id=str(driver.get("park_id") or ""),
-        driver_id=str(driver.get("id") or ""),
-    )
-    park = get_park_by_id(str(driver["park_id"]))
+    resolved_park_id = str(driver.get("park_id") or "")
+    resolved_driver_id = str(driver.get("id") or "")
+    if (
+        str(user_record.get("park_id") or "") != resolved_park_id
+        or str(user_record.get("driver_id") or "") != resolved_driver_id
+        or normalize_phone(str(user_record.get("phone") or "")) != phone
+    ):
+        save_user_session(
+            chat_id,
+            phone=phone,
+            park_id=resolved_park_id,
+            driver_id=resolved_driver_id,
+        )
+    park = get_park_by_id(resolved_park_id)
     return chat_id, telegram_user, user_record, driver, park, session, payload
 
 
