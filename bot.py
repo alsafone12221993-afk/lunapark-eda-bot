@@ -550,17 +550,27 @@ def _load_fleet_response_cache() -> None:
 
 def _save_fleet_response_cache() -> None:
     try:
-        _write_json(FLEET_CACHE_FILE, {
-            "income": INCOME_CACHE,
-            "adjustments": DRIVER_FINES_CACHE,
-            "orders": ADMIN_ORDERS_CACHE,
-            "transactions": DRIVER_TRANSACTIONS_CACHE,
-            "park_transactions": PARK_TRANSACTIONS_CACHE,
-            "park_orders": PARK_ORDERS_CACHE,
-            "driver_month_orders": DRIVER_MONTH_ORDERS_CACHE,
-            "monthly_courier_summaries": MONTHLY_COURIER_SUMMARIES,
-            "fleet_sync_state": FLEET_SYNC_STATE_CACHE,
-        })
+        if globals().get("_POSTGRES_POOL") is not None:
+            # Raw courier ledgers and month summaries live in normalized PostgreSQL tables.
+            # Keep only compact compatibility caches in the legacy JSON snapshot.
+            snapshot = {
+                "income": INCOME_CACHE,
+                "adjustments": DRIVER_FINES_CACHE,
+                "orders": ADMIN_ORDERS_CACHE,
+            }
+        else:
+            snapshot = {
+                "income": INCOME_CACHE,
+                "adjustments": DRIVER_FINES_CACHE,
+                "orders": ADMIN_ORDERS_CACHE,
+                "transactions": DRIVER_TRANSACTIONS_CACHE,
+                "park_transactions": PARK_TRANSACTIONS_CACHE,
+                "park_orders": PARK_ORDERS_CACHE,
+                "driver_month_orders": DRIVER_MONTH_ORDERS_CACHE,
+                "monthly_courier_summaries": MONTHLY_COURIER_SUMMARIES,
+                "fleet_sync_state": FLEET_SYNC_STATE_CACHE,
+            }
+        _write_json(FLEET_CACHE_FILE, snapshot)
     except Exception:
         logger.exception("Не удалось сохранить Fleet response cache")
 
@@ -1232,6 +1242,124 @@ async def _persist_courier_snapshot_to_postgres(
                     bool(monthly.get("orders_stale")),
                     bool(monthly.get("income_stale")),
                 )
+
+
+async def _hydrate_courier_cache_from_postgres(
+    park: dict[str, str],
+    driver_id: str,
+) -> None:
+    if _POSTGRES_POOL is None:
+        return
+    park_id = str(park["park_id"])
+    cache_key = f"{park_id}:{driver_id}"
+    now_ts = time.time()
+    now_utc = datetime.now(timezone.utc)
+
+    if cache_key not in DRIVER_TRANSACTIONS_CACHE:
+        rows = await _POSTGRES_POOL.fetch(
+            """
+            SELECT payload
+            FROM fleet_courier_transactions
+            WHERE park_id=$1 AND driver_id=$2
+              AND (event_at IS NULL OR event_at >= NOW() - INTERVAL '60 days')
+            ORDER BY event_at ASC NULLS FIRST
+            """,
+            park_id, driver_id,
+        )
+        if rows:
+            transactions = []
+            for row in rows:
+                payload = row["payload"]
+                if isinstance(payload, str):
+                    try:
+                        payload = json.loads(payload)
+                    except ValueError:
+                        payload = None
+                if isinstance(payload, dict):
+                    transactions.append(payload)
+            DRIVER_TRANSACTIONS_CACHE[cache_key] = {
+                "month": datetime.now(MSK_TZ).strftime("%Y-%m"),
+                "updated_at": now_ts - TRANSACTION_CACHE_TTL_SEC - 1,
+                "stale": False,
+                "last_full_sync": now_ts,
+                "items": transactions,
+            }
+
+    current_local = datetime.now(MSK_TZ).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    previous_local = (current_local - timedelta(days=1)).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    for month_start in (previous_local, current_local):
+        month_key = month_start.strftime("%Y-%m")
+        month_cache_key = f"{park_id}:{driver_id}:{month_key}"
+        if month_cache_key in DRIVER_MONTH_ORDERS_CACHE:
+            continue
+        month_end = (
+            month_start.replace(year=month_start.year + 1, month=1)
+            if month_start.month == 12
+            else month_start.replace(month=month_start.month + 1)
+        )
+        rows = await _POSTGRES_POOL.fetch(
+            """
+            SELECT payload
+            FROM fleet_courier_orders
+            WHERE park_id=$1 AND driver_id=$2
+              AND ended_at >= $3 AND ended_at < $4
+            ORDER BY ended_at ASC
+            """,
+            park_id, driver_id,
+            month_start.astimezone(timezone.utc),
+            month_end.astimezone(timezone.utc),
+        )
+        orders = []
+        for row in rows:
+            payload = row["payload"]
+            if isinstance(payload, str):
+                try:
+                    payload = json.loads(payload)
+                except ValueError:
+                    payload = None
+            if isinstance(payload, dict):
+                orders.append(payload)
+        # Mark the saved snapshot as complete to avoid a full-month re-download;
+        # the current month still refreshes its most recent 48 hours.
+        month_end_utc = month_end.astimezone(timezone.utc)
+        DRIVER_MONTH_ORDERS_CACHE[month_cache_key] = {
+            "month": month_key,
+            "updated_at": now_ts - MONTH_ORDER_CACHE_TTL_SEC - 1,
+            "last_full_sync": min(now_ts, month_end_utc.timestamp()) if month_end_utc <= now_utc else now_ts,
+            "stale": False,
+            "items": orders,
+        }
+
+    summary_rows = await _POSTGRES_POOL.fetch(
+        """
+        SELECT month, orders_count, earned_rub, order_amount_rub, distance_km,
+               distance_verb, transport_type, distance_missing_orders,
+               distance_estimated_orders, orders_collected, income_collected,
+               orders_stale, income_stale, updated_at
+        FROM fleet_courier_monthly_summaries
+        WHERE park_id=$1 AND driver_id=$2
+        """,
+        park_id, driver_id,
+    )
+    for row in summary_rows:
+        month_key = str(row["month"])
+        key = f"{park_id}:{driver_id}:{month_key}"
+        MONTHLY_COURIER_SUMMARIES[key] = {
+            "month": month_key,
+            "orders": row["orders_count"],
+            "earned_rub": float(row["earned_rub"]) if row["earned_rub"] is not None else None,
+            "order_amount_rub": float(row["order_amount_rub"]) if row["order_amount_rub"] is not None else None,
+            "distance_km": float(row["distance_km"]) if row["distance_km"] is not None else None,
+            "distance_verb": row["distance_verb"],
+            "transport_type": row["transport_type"],
+            "distance_missing_orders": row["distance_missing_orders"],
+            "distance_estimated_orders": row["distance_estimated_orders"],
+            "orders_collected": bool(row["orders_collected"]),
+            "income_collected": bool(row["income_collected"]),
+            "orders_stale": bool(row["orders_stale"]),
+            "income_stale": bool(row["income_stale"]),
+            "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
+        }
 
 
 async def _persist_monthly_summaries_to_postgres(
