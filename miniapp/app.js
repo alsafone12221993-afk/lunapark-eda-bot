@@ -223,7 +223,7 @@
     const stats = d.stats || {};
     const week = (stats.periods || {}).week || {};
     const bonus = d.bonus || {};
-    const first = p.first_name || String(p.name || "друг").split(/\\s+/)[1] || "друг";
+    const first = p.first_name || String(p.name || "друг").split(/\s+/)[1] || "друг";
     const stale = d.data_stale ? '<span class="balance-badge">Сохранённые данные</span>' : '<span class="balance-badge">Данные парка</span>';
 
     let bonusHtml = "";
@@ -502,9 +502,11 @@
       return;
     }
     if (control.dataset.action === "refresh" || control.dataset.action === "retry") {
+      const currentView = state.view;
       state.refreshing = true;
       state.view = state.view === "adjustments" ? "home" : state.view;
       await loadDashboard();
+      if (state.data && currentView === "stats") await loadStats(true);
       return;
     }
     if (control.dataset.action === "load-stats") {
