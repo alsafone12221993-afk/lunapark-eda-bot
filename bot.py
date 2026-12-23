@@ -5695,58 +5695,139 @@ async def _get_courier_supply_hours(
     return total_seconds
 
 
-async def show_courier_2026_summary(chat_id: int | str, driver: dict[str, Any]) -> None:
-    await send_ephemeral_text(chat_id, "🏆 Собираю твои итоги 2026 года…", ttl_sec=30)
-    park = get_park_by_id(driver["park_id"])
-    year_from = datetime(2026, 1, 1, tzinfo=MSK_TZ)
-    year_to = datetime(2027, 1, 1, tzinfo=MSK_TZ)
-    now = datetime.now(MSK_TZ)
-    year_to = min(year_to, now)
-    try:
-        async with aiohttp.ClientSession() as session:
-            transactions = await _fetch_park_transactions(
-                session, park, year_from.astimezone(timezone.utc), year_to.astimezone(timezone.utc)
-            )
-            driver_txs = [
-                tx for tx in transactions
-                if str(tx.get("driver_profile_id") or "").strip() == str(driver["id"])
-            ]
-            total_income = 0.0
-            tx_count = 0
-            for tx in driver_txs:
-                amount = _safe_float(tx.get("amount") if tx.get("amount") is not None else tx.get("value"))
-                category = str(tx.get("category_name") or tx.get("category_id") or "")
-                desc = str(tx.get("description") or tx.get("comment") or tx.get("reason") or "")
-                dt = _parse_tx_dt(tx)
-                if dt is None or dt.astimezone(MSK_TZ) < year_from or dt.astimezone(MSK_TZ) >= year_to:
-                    continue
-                if amount and not _income_skip(category, desc, amount):
-                    total_income += amount
-                    tx_count += 1
-            seconds = await _get_courier_supply_hours(
-                session, park, str(driver["id"]),
-                year_from, year_to,
-            )
-    except Exception as exc:
-        logger.exception("Не удалось собрать итоги 2026 для driver=%s", driver.get("id"))
-        await tg_send_text(
-            chat_id,
-            "Не получилось собрать итоги 2026. Попробуй немного позже — данные Яндекса пока недоступны.",
-            reply_markup=kb_courier_cabinet(),
-        )
-        return
 
+
+# Годовые итоги 2026: месячные страницы транзакций сохраняются отдельно.
+# При сбое API уже загруженные месяцы не теряются и повторно не скачиваются.
+YEAR_2026_CACHE_FILE = _data_file("year_2026_cache.json")
+_YEAR_2026_CACHE_LOCK = asyncio.Lock()
+_YEAR_2026_TASKS: dict[str, asyncio.Task] = {}
+_YEAR_2026_WAITERS: dict[str, set[str]] = defaultdict(set)
+
+
+def _load_year_2026_cache() -> dict[str, Any]:
+    raw = _read_json(YEAR_2026_CACHE_FILE, {})
+    return raw if isinstance(raw, dict) else {"months": {}, "summaries": {}}
+
+
+def _save_year_2026_cache(cache: dict[str, Any]) -> None:
+    _write_json(YEAR_2026_CACHE_FILE, cache)
+
+
+def _year_2026_summary_text(summary: dict[str, Any]) -> str:
+    seconds = max(0, int(summary.get("seconds") or 0))
     hours = seconds // 3600
     minutes = (seconds % 3600) // 60
     days = seconds // 86400
-    text = (
-        "🏆 ТВОИ ИТОГИ 2026 В ЛУНАПАРК ЕДЕ\n\n"
-        f"💰 Доход за год: {_fmt_rub(total_income)}\n"
-        f"⏱ Время на линии: {days} дн. {hours % 24} ч. {minutes} мин.\n"
-        f"🧾 Финансовых операций: {tx_count}\n\n"
+    return (
+        "🏆 ТВОИ ИТОГИ 2026 В ЛУНАПАРК ЕДЕ\\n\\n"
+        f"💰 Доход за год: {_fmt_rub(_safe_float(summary.get('total_income')))}\\n"
+        f"⏱ Время на линии: {days} дн. {hours % 24} ч. {minutes} мин.\\n"
+        f"🧾 Финансовых операций: {int(summary.get('tx_count') or 0)}\\n\\n"
         "Спасибо, что был с нами в этом году! Пусть следующий будет ещё продуктивнее 💚"
     )
-    await tg_send_text(chat_id, text, reply_markup=kb_courier_cabinet())
+
+
+async def _build_year_2026_summary(chat_id: str, driver: dict[str, Any], park: dict[str, str]) -> None:
+    park_id = str(park["park_id"])
+    driver_id = str(driver["id"])
+    cache_key = f"{park_id}:{driver_id}"
+    year_start = datetime(2026, 1, 1, tzinfo=MSK_TZ)
+    year_end = min(datetime(2027, 1, 1, tzinfo=MSK_TZ), datetime.now(MSK_TZ))
+    cache = _load_year_2026_cache()
+    months = cache.setdefault("months", {}).setdefault(park_id, {})
+    try:
+        async with aiohttp.ClientSession() as session:
+            cursor = year_start
+            while cursor < year_end:
+                next_month = (cursor.replace(day=28) + timedelta(days=4)).replace(day=1)
+                chunk_end = min(next_month, year_end)
+                month_key = cursor.strftime("%Y-%m")
+                if month_key not in months:
+                    transactions = await _fetch_park_transactions(
+                        session, park, cursor.astimezone(timezone.utc), chunk_end.astimezone(timezone.utc)
+                    )
+                    async with _YEAR_2026_CACHE_LOCK:
+                        latest = _load_year_2026_cache()
+                        latest_months = latest.setdefault("months", {}).setdefault(park_id, {})
+                        latest_months[month_key] = transactions
+                        _save_year_2026_cache(latest)
+                        cache = latest
+                        months = latest_months
+                    logger.info(
+                        "Итоги 2026: сохранён месяц park=%s month=%s transactions=%s",
+                        park_id, month_key, len(transactions),
+                    )
+                cursor = chunk_end
+
+            total_income = 0.0
+            tx_count = 0
+            for txs in months.values():
+                if not isinstance(txs, list):
+                    continue
+                for tx in txs:
+                    if not isinstance(tx, dict) or str(tx.get("driver_profile_id") or "").strip() != driver_id:
+                        continue
+                    amount = _safe_float(tx.get("amount") if tx.get("amount") is not None else tx.get("value"))
+                    category = str(tx.get("category_name") or tx.get("category_id") or "")
+                    desc = str(tx.get("description") or tx.get("comment") or tx.get("reason") or "")
+                    dt = _parse_tx_dt(tx)
+                    if dt is None or dt.astimezone(MSK_TZ) < year_start or dt.astimezone(MSK_TZ) >= year_end:
+                        continue
+                    if amount and not _income_skip(category, desc, amount):
+                        total_income += amount
+                        tx_count += 1
+
+            seconds = await _get_courier_supply_hours(session, park, driver_id, year_start, year_end)
+            summary = {
+                "total_income": total_income,
+                "tx_count": tx_count,
+                "seconds": seconds,
+                "updated_at": time.time(),
+            }
+            async with _YEAR_2026_CACHE_LOCK:
+                latest = _load_year_2026_cache()
+                latest.setdefault("summaries", {})[cache_key] = summary
+                _save_year_2026_cache(latest)
+            logger.info(
+                "Итоги 2026 готовы: park=%s driver=%s months=%s tx=%s",
+                park_id, driver_id, len(months), tx_count,
+            )
+            await tg_send_text(chat_id, _year_2026_summary_text(summary), reply_markup=kb_courier_cabinet())
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception("Фоновая сборка итогов 2026 не удалась: park=%s driver=%s", park_id, driver_id)
+        await tg_send_text(
+            chat_id,
+            "Не удалось завершить сборку итогов. Уже загруженные месяцы сохранены — нажми кнопку позже, продолжим с места остановки.",
+            reply_markup=kb_courier_cabinet(),
+        )
+    finally:
+        _YEAR_2026_TASKS.pop(cache_key, None)
+
+
+async def show_courier_2026_summary(chat_id: int | str, driver: dict[str, Any]) -> None:
+    park_id = str(driver["park_id"])
+    driver_id = str(driver["id"])
+    cache_key = f"{park_id}:{driver_id}"
+    cache = _load_year_2026_cache()
+    summary = (cache.get("summaries") or {}).get(cache_key)
+    # Готовый результат отдаём сразу; обновление можно выполнить отдельно по TTL.
+    if isinstance(summary, dict) and time.time() - float(summary.get("updated_at") or 0) < 21600:
+        await tg_send_text(chat_id, _year_2026_summary_text(summary), reply_markup=kb_courier_cabinet())
+        return
+
+    task = _YEAR_2026_TASKS.get(cache_key)
+    if task is None or task.done():
+        park = get_park_by_id(park_id)
+        task = asyncio.create_task(_build_year_2026_summary(str(chat_id), driver, park))
+        _YEAR_2026_TASKS[cache_key] = task
+    await tg_send_text(
+        chat_id,
+        "🏆 Готовлю твои итоги 2026.\\n\\nСобираю данные по месяцам и сохраняю каждый загруженный период. Это может занять некоторое время. Когда расчёт завершится, пришлю результат сюда. Если API прервёт загрузку, уже собранные месяцы сохранятся.",
+        reply_markup=kb_courier_cabinet(),
+    )
 
 
 async def show_courier_income(chat_id: int | str, driver: dict[str, Any]) -> None:
