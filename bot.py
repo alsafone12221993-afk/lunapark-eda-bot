@@ -845,6 +845,446 @@ async def _persist_fleet_cache_to_postgres() -> bool:
         return False
 
 
+def _fleet_parse_iso(raw: Any) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        value = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def _linked_couriers_from_users() -> list[dict[str, Any]]:
+    users = _read_json(USERS_FILE, {})
+    if not isinstance(users, dict):
+        return []
+    result: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    configured_park_ids = {str(park.get("park_id") or "") for park in PARKS_CONFIG}
+    for telegram_id, record in users.items():
+        if not isinstance(record, dict):
+            continue
+        driver_id = str(record.get("driver_id") or "").strip()
+        phone = normalize_phone(str(record.get("phone") or ""))
+        park_id = str(record.get("park_id") or "").strip()
+        if not (driver_id and phone and park_id and park_id in configured_park_ids):
+            continue
+        key = f"{park_id}:{driver_id}"
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append({
+            "park_id": park_id,
+            "driver_id": driver_id,
+            "telegram_id": str(telegram_id),
+            "phone": phone,
+            "last_seen_at": _fleet_parse_iso(record.get("last_seen_at")),
+            "work_status": str(record.get("work_status") or ""),
+            "full_name": str(record.get("full_name") or ""),
+        })
+    return result
+
+
+async def _refresh_fleet_courier_roster(force: bool = False) -> None:
+    global _FLEET_SYNC_LAST_ROSTER_REFRESH
+    now_mono = time.monotonic()
+    if not force and now_mono - _FLEET_SYNC_LAST_ROSTER_REFRESH < FLEET_SYNC_ROSTER_REFRESH_SEC:
+        return
+    async with _FLEET_SYNC_ROSTER_LOCK:
+        now_mono = time.monotonic()
+        if not force and now_mono - _FLEET_SYNC_LAST_ROSTER_REFRESH < FLEET_SYNC_ROSTER_REFRESH_SEC:
+            return
+        couriers = _linked_couriers_from_users()
+        if _POSTGRES_POOL is not None:
+            rows = [
+                (
+                    item["park_id"], item["driver_id"], item["telegram_id"],
+                    item["phone"], item["work_status"], item["last_seen_at"],
+                )
+                for item in couriers
+            ]
+            if rows:
+                async with _POSTGRES_POOL.acquire() as conn:
+                    await conn.executemany(
+                        """
+                        INSERT INTO fleet_courier_sync_state
+                            (park_id, driver_id, telegram_id, phone, work_status, last_seen_at)
+                        VALUES ($1, $2, $3, $4, $5, $6)
+                        ON CONFLICT (park_id, driver_id) DO UPDATE SET
+                            telegram_id = EXCLUDED.telegram_id,
+                            phone = EXCLUDED.phone,
+                            work_status = EXCLUDED.work_status,
+                            last_seen_at = EXCLUDED.last_seen_at,
+                            next_sync_at = CASE
+                                WHEN EXCLUDED.last_seen_at IS DISTINCT FROM fleet_courier_sync_state.last_seen_at
+                                THEN LEAST(fleet_courier_sync_state.next_sync_at, NOW())
+                                ELSE fleet_courier_sync_state.next_sync_at
+                            END,
+                            updated_at = NOW()
+                        """,
+                        rows,
+                    )
+        else:
+            now_ts = time.time()
+            for item in couriers:
+                key = f"{item['park_id']}:{item['driver_id']}"
+                state = FLEET_SYNC_STATE_CACHE.get(key)
+                if not isinstance(state, dict):
+                    state = {
+                        "next_sync_at": 0.0,
+                        "lease_until": 0.0,
+                        "fail_count": 0,
+                        "last_sync_at": 0.0,
+                    }
+                old_seen = _fleet_parse_iso(state.get("last_seen_at"))
+                new_seen = item.get("last_seen_at")
+                if new_seen and (old_seen is None or new_seen > old_seen):
+                    state["next_sync_at"] = min(float(state.get("next_sync_at") or now_ts), now_ts)
+                state.update({
+                    "park_id": item["park_id"],
+                    "driver_id": item["driver_id"],
+                    "telegram_id": item["telegram_id"],
+                    "phone": item["phone"],
+                    "work_status": item["work_status"],
+                    "last_seen_at": new_seen.isoformat() if new_seen else None,
+                })
+                FLEET_SYNC_STATE_CACHE[key] = state
+            _save_fleet_response_cache()
+        _FLEET_SYNC_LAST_ROSTER_REFRESH = now_mono
+        logger.info(
+            "Fleet sync roster: linked_couriers=%s storage=%s",
+            len(couriers), "postgres" if _POSTGRES_POOL is not None else "local_json",
+        )
+
+
+async def _claim_fleet_sync_job() -> dict[str, Any] | None:
+    if _POSTGRES_POOL is not None:
+        async with _POSTGRES_POOL.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                WITH candidate AS (
+                    SELECT park_id, driver_id
+                    FROM fleet_courier_sync_state
+                    WHERE next_sync_at <= NOW()
+                      AND (lease_until IS NULL OR lease_until < NOW())
+                    ORDER BY
+                        CASE WHEN last_seen_at >= NOW() - INTERVAL '2 hours' THEN 0 ELSE 1 END,
+                        next_sync_at ASC
+                    FOR UPDATE SKIP LOCKED
+                    LIMIT 1
+                )
+                UPDATE fleet_courier_sync_state AS state
+                SET lease_until = NOW() + ($1 * INTERVAL '1 second'),
+                    updated_at = NOW()
+                FROM candidate
+                WHERE state.park_id = candidate.park_id
+                  AND state.driver_id = candidate.driver_id
+                RETURNING state.*
+                """,
+                FLEET_SYNC_LEASE_SEC,
+            )
+            return dict(row) if row else None
+
+    async with _FLEET_SYNC_LOCAL_CLAIM_LOCK:
+        now_ts = time.time()
+        due: list[tuple[int, float, str, dict[str, Any]]] = []
+        for key, state in FLEET_SYNC_STATE_CACHE.items():
+            if not isinstance(state, dict):
+                continue
+            if float(state.get("next_sync_at") or 0) > now_ts:
+                continue
+            if float(state.get("lease_until") or 0) > now_ts:
+                continue
+            last_seen = _fleet_parse_iso(state.get("last_seen_at"))
+            recent = bool(last_seen and (datetime.now(timezone.utc) - last_seen).total_seconds() <= 7200)
+            due.append((0 if recent else 1, float(state.get("next_sync_at") or 0), key, state))
+        if not due:
+            return None
+        due.sort(key=lambda item: (item[0], item[1]))
+        _, _, key, state = due[0]
+        state["lease_until"] = now_ts + FLEET_SYNC_LEASE_SEC
+        _save_fleet_response_cache()
+        return dict(state, _cache_key=key)
+
+
+async def _finish_fleet_sync_job(job: dict[str, Any], success: bool, error: str = "") -> None:
+    park_id = str(job.get("park_id") or "")
+    driver_id = str(job.get("driver_id") or "")
+    if not park_id or not driver_id:
+        return
+    if _POSTGRES_POOL is not None:
+        async with _POSTGRES_POOL.acquire() as conn:
+            if success:
+                await conn.execute(
+                    """
+                    UPDATE fleet_courier_sync_state
+                    SET last_sync_at = NOW(), fail_count = 0, last_error = NULL,
+                        lease_until = NULL,
+                        next_sync_at = NOW() + (
+                            CASE
+                                WHEN last_seen_at >= NOW() - INTERVAL '2 hours'
+                                  OR LOWER(COALESCE(work_status, '')) IN ('working', 'работает')
+                                THEN $3 ELSE $4
+                            END * INTERVAL '1 second'
+                        ),
+                        updated_at = NOW()
+                    WHERE park_id = $1 AND driver_id = $2
+                    """,
+                    park_id, driver_id,
+                    FLEET_SYNC_ACTIVE_INTERVAL_SEC, FLEET_SYNC_IDLE_INTERVAL_SEC,
+                )
+            else:
+                current_fail_count = await conn.fetchval(
+                    "SELECT fail_count FROM fleet_courier_sync_state WHERE park_id=$1 AND driver_id=$2",
+                    park_id, driver_id,
+                )
+                fail_count = int(current_fail_count or 0) + 1
+                delay = min(6 * 3600, 300 * (2 ** min(fail_count - 1, 6))) + random.uniform(0, 60)
+                await conn.execute(
+                    """
+                    UPDATE fleet_courier_sync_state
+                    SET fail_count = $3, last_error = $4, lease_until = NULL,
+                        next_sync_at = NOW() + ($5 * INTERVAL '1 second'),
+                        updated_at = NOW()
+                    WHERE park_id = $1 AND driver_id = $2
+                    """,
+                    park_id, driver_id, fail_count, str(error)[:300], int(delay),
+                )
+        return
+
+    cache_key = str(job.get("_cache_key") or f"{park_id}:{driver_id}")
+    state = FLEET_SYNC_STATE_CACHE.setdefault(cache_key, dict(job))
+    state["lease_until"] = 0.0
+    if success:
+        state["last_sync_at"] = time.time()
+        state["fail_count"] = 0
+        state["last_error"] = ""
+        last_seen = _fleet_parse_iso(state.get("last_seen_at"))
+        recent = bool(last_seen and (datetime.now(timezone.utc) - last_seen).total_seconds() <= 7200)
+        interval = FLEET_SYNC_ACTIVE_INTERVAL_SEC if recent or str(state.get("work_status") or "").lower() in ("working", "работает") else FLEET_SYNC_IDLE_INTERVAL_SEC
+        state["next_sync_at"] = time.time() + interval
+    else:
+        fail_count = int(state.get("fail_count") or 0) + 1
+        delay = min(6 * 3600, 300 * (2 ** min(fail_count - 1, 6))) + random.uniform(0, 60)
+        state["fail_count"] = fail_count
+        state["last_error"] = str(error)[:300]
+        state["next_sync_at"] = time.time() + delay
+    FLEET_SYNC_STATE_CACHE[cache_key] = state
+    _save_fleet_response_cache()
+
+
+async def _persist_courier_snapshot_to_postgres(
+    park: dict[str, str],
+    driver: dict[str, Any],
+    telegram_id: str = "",
+    last_seen_at: datetime | None = None,
+) -> None:
+    if _POSTGRES_POOL is None:
+        return
+    park_id = str(park.get("park_id") or "")
+    driver_id = str(driver.get("id") or "")
+    if not (park_id and driver_id):
+        return
+
+    tx_key = f"{park_id}:{driver_id}"
+    tx_cache = DRIVER_TRANSACTIONS_CACHE.get(tx_key) or {}
+    transactions = tx_cache.get("items") if isinstance(tx_cache.get("items"), list) else []
+    orders: list[dict[str, Any]] = []
+    prefix = f"{park_id}:{driver_id}:"
+    for cache_key, month_cache in DRIVER_MONTH_ORDERS_CACHE.items():
+        if cache_key.startswith(prefix) and isinstance(month_cache, dict):
+            raw_items = month_cache.get("items")
+            if isinstance(raw_items, list):
+                orders.extend(item for item in raw_items if isinstance(item, dict))
+
+    monthly_rows = [
+        item for key, item in MONTHLY_COURIER_SUMMARIES.items()
+        if key.startswith(prefix) and isinstance(item, dict)
+    ]
+    profile_payload = json.dumps(driver, ensure_ascii=False, separators=(",", ":"), default=str)
+    order_rows: list[tuple[Any, ...]] = []
+    for order in orders:
+        order_id = str(order.get("id") or "").strip()
+        if not order_id:
+            raw = json.dumps(order, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+            order_id = "hash:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        ended_at = _parse_order_dt(order)
+        order_rows.append((
+            park_id, driver_id, order_id, ended_at,
+            str(order.get("status") or ""),
+            str(round(_extract_order_price(order), 2)),
+            str(round(_extract_order_distance_km(order), 3)),
+            str(order.get("eats_courier_type") or ""),
+            json.dumps(order, ensure_ascii=False, separators=(",", ":"), default=str),
+        ))
+
+    transaction_rows: list[tuple[Any, ...]] = []
+    for tx in transactions:
+        if not isinstance(tx, dict):
+            continue
+        transaction_rows.append((
+            park_id, driver_id, _transaction_cache_item_key(tx),
+            _parse_tx_dt(tx),
+            str(_safe_float(tx.get("amount") if tx.get("amount") is not None else tx.get("value"))),
+            str(tx.get("category_id") or ""),
+            str(tx.get("category_name") or ""),
+            str(tx.get("description") or tx.get("comment") or tx.get("reason") or ""),
+            json.dumps(tx, ensure_ascii=False, separators=(",", ":"), default=str),
+        ))
+
+    async with _POSTGRES_POOL.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute(
+                """
+                INSERT INTO fleet_couriers
+                    (park_id, driver_id, telegram_id, phone, full_name, city, transport_type,
+                     work_status, balance_rub, profile_payload, last_seen_at, last_synced_at, updated_at)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,NOW(),NOW())
+                ON CONFLICT (park_id, driver_id) DO UPDATE SET
+                    telegram_id=EXCLUDED.telegram_id,
+                    phone=EXCLUDED.phone,
+                    full_name=EXCLUDED.full_name,
+                    city=EXCLUDED.city,
+                    transport_type=EXCLUDED.transport_type,
+                    work_status=EXCLUDED.work_status,
+                    balance_rub=EXCLUDED.balance_rub,
+                    profile_payload=EXCLUDED.profile_payload,
+                    last_seen_at=COALESCE(EXCLUDED.last_seen_at, fleet_couriers.last_seen_at),
+                    last_synced_at=NOW(),
+                    updated_at=NOW()
+                """,
+                park_id, driver_id, str(telegram_id or ""),
+                str(driver.get("phone") or ""),
+                str(driver.get("full_name") or ""),
+                str(driver.get("city") or ""),
+                str(driver.get("category") or driver.get("transport_hint") or ""),
+                str(driver.get("work_status") or ""),
+                str(round(_safe_float(driver.get("balance")), 2)),
+                profile_payload, last_seen_at,
+            )
+            for start in range(0, len(order_rows), 500):
+                await conn.executemany(
+                    """
+                    INSERT INTO fleet_courier_orders
+                        (park_id, driver_id, order_id, ended_at, status, order_amount_rub,
+                         distance_km, courier_type, payload, synced_at)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,NOW())
+                    ON CONFLICT (park_id, driver_id, order_id) DO UPDATE SET
+                        ended_at=EXCLUDED.ended_at, status=EXCLUDED.status,
+                        order_amount_rub=EXCLUDED.order_amount_rub, distance_km=EXCLUDED.distance_km,
+                        courier_type=EXCLUDED.courier_type, payload=EXCLUDED.payload, synced_at=NOW()
+                    """,
+                    order_rows[start:start + 500],
+                )
+            for start in range(0, len(transaction_rows), 500):
+                await conn.executemany(
+                    """
+                    INSERT INTO fleet_courier_transactions
+                        (park_id, driver_id, transaction_key, event_at, amount_rub,
+                         category_id, category_name, description, payload, synced_at)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,NOW())
+                    ON CONFLICT (park_id, driver_id, transaction_key) DO UPDATE SET
+                        event_at=EXCLUDED.event_at, amount_rub=EXCLUDED.amount_rub,
+                        category_id=EXCLUDED.category_id, category_name=EXCLUDED.category_name,
+                        description=EXCLUDED.description, payload=EXCLUDED.payload, synced_at=NOW()
+                    """,
+                    transaction_rows[start:start + 500],
+                )
+            for monthly in monthly_rows:
+                month_key = str(monthly.get("month") or "")
+                if not month_key:
+                    continue
+                await conn.execute(
+                    """
+                    INSERT INTO fleet_courier_monthly_summaries
+                        (park_id, driver_id, month, orders_count, earned_rub, order_amount_rub,
+                         distance_km, distance_missing_orders, distance_estimated_orders,
+                         transport_type, distance_verb, orders_collected, income_collected,
+                         orders_stale, income_stale, updated_at)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,NOW())
+                    ON CONFLICT (park_id, driver_id, month) DO UPDATE SET
+                        orders_count=COALESCE(EXCLUDED.orders_count, fleet_courier_monthly_summaries.orders_count),
+                        earned_rub=COALESCE(EXCLUDED.earned_rub, fleet_courier_monthly_summaries.earned_rub),
+                        order_amount_rub=COALESCE(EXCLUDED.order_amount_rub, fleet_courier_monthly_summaries.order_amount_rub),
+                        distance_km=COALESCE(EXCLUDED.distance_km, fleet_courier_monthly_summaries.distance_km),
+                        distance_missing_orders=COALESCE(EXCLUDED.distance_missing_orders, fleet_courier_monthly_summaries.distance_missing_orders),
+                        distance_estimated_orders=COALESCE(EXCLUDED.distance_estimated_orders, fleet_courier_monthly_summaries.distance_estimated_orders),
+                        transport_type=COALESCE(EXCLUDED.transport_type, fleet_courier_monthly_summaries.transport_type),
+                        distance_verb=COALESCE(EXCLUDED.distance_verb, fleet_courier_monthly_summaries.distance_verb),
+                        orders_collected=fleet_courier_monthly_summaries.orders_collected OR EXCLUDED.orders_collected,
+                        income_collected=fleet_courier_monthly_summaries.income_collected OR EXCLUDED.income_collected,
+                        orders_stale=EXCLUDED.orders_stale,
+                        income_stale=EXCLUDED.income_stale,
+                        updated_at=NOW()
+                    """,
+                    park_id, driver_id, month_key,
+                    int(monthly["orders"]) if monthly.get("orders") is not None else None,
+                    str(round(_safe_float(monthly.get("earned_rub")), 2)) if monthly.get("earned_rub") is not None else None,
+                    str(round(_safe_float(monthly.get("order_amount_rub")), 2)) if monthly.get("order_amount_rub") is not None else None,
+                    str(round(_safe_float(monthly.get("distance_km")), 2)) if monthly.get("distance_km") is not None else None,
+                    int(monthly["distance_missing_orders"]) if monthly.get("distance_missing_orders") is not None else None,
+                    int(monthly["distance_estimated_orders"]) if monthly.get("distance_estimated_orders") is not None else None,
+                    str(monthly.get("transport_type") or ""),
+                    str(monthly.get("distance_verb") or ""),
+                    bool(monthly.get("orders_collected")),
+                    bool(monthly.get("income_collected")),
+                    bool(monthly.get("orders_stale")),
+                    bool(monthly.get("income_stale")),
+                )
+
+
+async def _persist_monthly_summaries_to_postgres(
+    park_id: str,
+    driver_id: str,
+) -> None:
+    if _POSTGRES_POOL is None:
+        return
+    prefix = f"{park_id}:{driver_id}:"
+    async with _POSTGRES_POOL.acquire() as conn:
+        for key, monthly in MONTHLY_COURIER_SUMMARIES.items():
+            if not key.startswith(prefix) or not isinstance(monthly, dict):
+                continue
+            month_key = str(monthly.get("month") or key.rsplit(":", 1)[-1])
+            await conn.execute(
+                """
+                INSERT INTO fleet_courier_monthly_summaries
+                    (park_id, driver_id, month, orders_count, earned_rub, order_amount_rub,
+                     distance_km, distance_missing_orders, distance_estimated_orders,
+                     transport_type, distance_verb, orders_collected, income_collected,
+                     orders_stale, income_stale, updated_at)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,NOW())
+                ON CONFLICT (park_id, driver_id, month) DO UPDATE SET
+                    orders_count=COALESCE(EXCLUDED.orders_count, fleet_courier_monthly_summaries.orders_count),
+                    earned_rub=COALESCE(EXCLUDED.earned_rub, fleet_courier_monthly_summaries.earned_rub),
+                    order_amount_rub=COALESCE(EXCLUDED.order_amount_rub, fleet_courier_monthly_summaries.order_amount_rub),
+                    distance_km=COALESCE(EXCLUDED.distance_km, fleet_courier_monthly_summaries.distance_km),
+                    distance_missing_orders=COALESCE(EXCLUDED.distance_missing_orders, fleet_courier_monthly_summaries.distance_missing_orders),
+                    distance_estimated_orders=COALESCE(EXCLUDED.distance_estimated_orders, fleet_courier_monthly_summaries.distance_estimated_orders),
+                    transport_type=COALESCE(EXCLUDED.transport_type, fleet_courier_monthly_summaries.transport_type),
+                    distance_verb=COALESCE(EXCLUDED.distance_verb, fleet_courier_monthly_summaries.distance_verb),
+                    orders_collected=fleet_courier_monthly_summaries.orders_collected OR EXCLUDED.orders_collected,
+                    income_collected=fleet_courier_monthly_summaries.income_collected OR EXCLUDED.income_collected,
+                    orders_stale=EXCLUDED.orders_stale,
+                    income_stale=EXCLUDED.income_stale,
+                    updated_at=NOW()
+                """,
+                park_id, driver_id, month_key,
+                int(monthly["orders"]) if monthly.get("orders") is not None else None,
+                str(round(_safe_float(monthly.get("earned_rub")), 2)) if monthly.get("earned_rub") is not None else None,
+                str(round(_safe_float(monthly.get("order_amount_rub")), 2)) if monthly.get("order_amount_rub") is not None else None,
+                str(round(_safe_float(monthly.get("distance_km")), 2)) if monthly.get("distance_km") is not None else None,
+                int(monthly["distance_missing_orders"]) if monthly.get("distance_missing_orders") is not None else None,
+                int(monthly["distance_estimated_orders"]) if monthly.get("distance_estimated_orders") is not None else None,
+                str(monthly.get("transport_type") or ""),
+                str(monthly.get("distance_verb") or ""),
+                bool(monthly.get("orders_collected")),
+                bool(monthly.get("income_collected")),
+                bool(monthly.get("orders_stale")),
+                bool(monthly.get("income_stale")),
+            )
+
+
 async def postgres_cache_worker() -> None:
     """Периодически зеркалирует Fleet JSON cache в PostgreSQL."""
     last_mtime = -1.0
