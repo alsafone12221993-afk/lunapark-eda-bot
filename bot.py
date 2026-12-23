@@ -4009,6 +4009,19 @@ def _schedule_order_track_refresh(park: dict[str, str], order_id: str) -> None:
                 )
             logger.info("orders/track: фоновое расстояние сохранено order=%s km=%.3f", order_id, km)
         except Exception as exc:
+            # Remember a failed attempt so the same unavailable track is not
+            # requested every five minutes. The stats builder retries after 6h.
+            try:
+                async with _ORDER_DISTANCE_WRITE_LOCK:
+                    known = _load_order_distances()
+                    known[cache_key] = {
+                        "km": 0.0,
+                        "ts": time.time(),
+                        "error": type(exc).__name__,
+                    }
+                    _write_json(ORDER_DISTANCES_FILE, known)
+            except Exception:
+                logger.exception("orders/track: не удалось сохранить cooldown для order=%s", order_id)
             logger.warning("orders/track: фоновая загрузка не удалась order=%s: %s", order_id, exc)
         finally:
             _ORDER_TRACK_REFRESH_TASKS.discard(cache_key)
