@@ -267,6 +267,7 @@
       '<a class="action-link" href="' + escapeHtml(links.courier_chat || "#") + '" target="_blank" rel="noopener">Чат курьеров <span>↗</span></a>' +
       '<a class="action-link" href="' + escapeHtml(links.thermobox || "#") + '" target="_blank" rel="noopener">Термокороб <span>↗</span></a>' +
       '<a class="action-link" href="' + escapeHtml(links.connect || "#") + '" target="_blank" rel="noopener">Подключение и вопросы по профилю <span>↗</span></a>' +
+      '<a class="action-link" href="' + escapeHtml(links.study || "#") + '" target="_blank" rel="noopener">Группа обучения <span>↗</span></a>' +
       '<a class="action-link" href="tel:' + escapeHtml(links.support_phone_raw || "") + '">Позвонить в Лунапарк <span>↗</span></a>' +
       '</div><div class="footnote">Профиль синхронизируется с данными парка Яндекс Про.</div>';
   }
