@@ -7262,6 +7262,10 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
             await tg_send_text(chat_id, f"Номер {target_p} не был привязан.", reply_markup=kb_admin_menu(True))
         return
 
+    if raw_text.strip().lower() in ("/fleet_sync", "/fleetstatus", "/fleet_status") and is_adm:
+        await tg_send_text(chat_id, await build_fleet_sync_status_text())
+        return
+
     if raw_text.startswith("/diag_km") and is_super:
         parts = raw_text.split(maxsplit=1)
         await send_ephemeral_text(chat_id, "Запрашиваю заказ и трек в Fleet API, это займёт до минуты...", ttl_sec=20)
@@ -9572,8 +9576,16 @@ async def _sync_one_registered_courier(job: dict[str, Any]) -> dict[str, Any]:
     if pending:
         await asyncio.gather(*pending, return_exceptions=True)
 
-    income_result = income_task.result() if income_task in done and not income_task.exception() else None
-    stats_result = stats_task.result() if stats_task in done and not stats_task.exception() else None
+    def _completed_task_result(task: asyncio.Task) -> Any:
+        if task not in done:
+            return None
+        try:
+            return task.result()
+        except BaseException:
+            return None
+
+    income_result = _completed_task_result(income_task)
+    stats_result = _completed_task_result(stats_task)
 
     income = income_result if isinstance(income_result, dict) else {}
     stats = stats_result if isinstance(stats_result, dict) else {}
