@@ -5743,26 +5743,32 @@ async def _build_year_2026_summary(chat_id: str, driver: dict[str, Any], park: d
                 next_month = (cursor.replace(day=28) + timedelta(days=4)).replace(day=1)
                 chunk_end = min(next_month, year_end)
                 month_key = cursor.strftime("%Y-%m")
-                if month_key not in months:
+                month_entry = months.get(month_key)
+                month_items = month_entry.get("items") if isinstance(month_entry, dict) else month_entry
+                month_updated = float(month_entry.get("updated_at") or 0) if isinstance(month_entry, dict) else 0.0
+                is_current_month = month_key == year_end.strftime("%Y-%m")
+                refresh_current_month = is_current_month and time.time() - month_updated >= 21600
+                if not isinstance(month_items, list) or refresh_current_month:
                     transactions = await _fetch_park_transactions(
                         session, park, cursor.astimezone(timezone.utc), chunk_end.astimezone(timezone.utc)
                     )
                     async with _YEAR_2026_CACHE_LOCK:
                         latest = _load_year_2026_cache()
                         latest_months = latest.setdefault("months", {}).setdefault(park_id, {})
-                        latest_months[month_key] = transactions
+                        latest_months[month_key] = {"items": transactions, "updated_at": time.time()}
                         _save_year_2026_cache(latest)
                         cache = latest
                         months = latest_months
                     logger.info(
-                        "Итоги 2026: сохранён месяц park=%s month=%s transactions=%s",
+                        "Итоги 2026: сохранён/обновлён месяц park=%s month=%s transactions=%s",
                         park_id, month_key, len(transactions),
                     )
                 cursor = chunk_end
 
             total_income = 0.0
             tx_count = 0
-            for txs in months.values():
+            for month_entry in months.values():
+                txs = month_entry.get("items") if isinstance(month_entry, dict) else month_entry
                 if not isinstance(txs, list):
                     continue
                 for tx in txs:
