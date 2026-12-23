@@ -701,6 +701,12 @@ FLEET_RELIABILITY_DDL = (
     "CREATE INDEX IF NOT EXISTS idx_fleet_transactions_driver_event ON fleet_courier_transactions (park_id, driver_id, event_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_fleet_sync_due ON fleet_courier_sync_state (next_sync_at, lease_until)",
     "CREATE INDEX IF NOT EXISTS idx_fleet_monthly_driver_month ON fleet_courier_monthly_summaries (park_id, driver_id, month DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS fleet_schema_migrations (
+        migration_key TEXT PRIMARY KEY,
+        completed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
 )
 
 
@@ -758,6 +764,85 @@ async def _diagnose_postgres_network() -> tuple[bool, str]:
     except Exception as exc:
         logger.error("PostgreSQL диагностика: непредвиденная ошибка %s", type(exc).__name__)
         return False, "diagnostic_error"
+
+
+async def _migrate_legacy_fleet_cache_to_postgres() -> None:
+    """One-time, idempotent migration from the previous monolithic JSON cache."""
+    if _POSTGRES_POOL is None:
+        return
+    migration_key = "legacy_fleet_json_to_normalized_v1"
+    async with _POSTGRES_POOL.acquire() as lock_conn:
+        locked = await lock_conn.fetchval(
+            "SELECT pg_try_advisory_lock(hashtext($1))",
+            migration_key,
+        )
+        if not locked:
+            logger.info("Fleet legacy cache migration is already running in another instance")
+            return
+        try:
+            completed = await lock_conn.fetchval(
+                "SELECT 1 FROM fleet_schema_migrations WHERE migration_key=$1",
+                migration_key,
+            )
+            if completed:
+                return
+
+            migrated_orders = 0
+            migrated_transactions = 0
+            migrated_months = 0
+
+            for cache_key, item in list(DRIVER_TRANSACTIONS_CACHE.items()):
+                if not isinstance(item, dict) or not isinstance(item.get("items"), list):
+                    continue
+                parts = str(cache_key).split(":", 1)
+                if len(parts) != 2:
+                    continue
+                park_id, driver_id = parts
+                park = get_park_by_id(park_id)
+                await _persist_courier_transactions_to_postgres(
+                    park, driver_id, item["items"]
+                )
+                migrated_transactions += len(item["items"])
+
+            for cache_key, item in list(DRIVER_MONTH_ORDERS_CACHE.items()):
+                if not isinstance(item, dict) or not isinstance(item.get("items"), list):
+                    continue
+                parts = str(cache_key).split(":", 2)
+                if len(parts) != 3:
+                    continue
+                park_id, driver_id, _month = parts
+                park = get_park_by_id(park_id)
+                await _persist_courier_orders_to_postgres(
+                    park, driver_id, item["items"]
+                )
+                migrated_orders += len(item["items"])
+
+            drivers_with_months: set[tuple[str, str]] = set()
+            for cache_key in MONTHLY_COURIER_SUMMARIES:
+                parts = str(cache_key).split(":", 2)
+                if len(parts) == 3:
+                    drivers_with_months.add((parts[0], parts[1]))
+            for park_id, driver_id in drivers_with_months:
+                await _persist_monthly_summaries_to_postgres(park_id, driver_id)
+                migrated_months += 1
+
+            await lock_conn.execute(
+                """
+                INSERT INTO fleet_schema_migrations (migration_key, completed_at)
+                VALUES ($1, NOW())
+                ON CONFLICT (migration_key) DO UPDATE SET completed_at=NOW()
+                """,
+                migration_key,
+            )
+            logger.info(
+                "Fleet legacy JSON migration completed: transactions=%s orders=%s courier_month_archives=%s",
+                migrated_transactions, migrated_orders, migrated_months,
+            )
+        finally:
+            await lock_conn.execute(
+                "SELECT pg_advisory_unlock(hashtext($1))",
+                migration_key,
+            )
 
 
 async def _init_postgres_cache() -> bool:
@@ -823,6 +908,7 @@ async def _init_postgres_cache() -> bool:
         ADMIN_ORDERS_CACHE["ts"] = 0.0
         ADMIN_ORDERS_CACHE["data"] = None
         _load_fleet_response_cache()
+        await _migrate_legacy_fleet_cache_to_postgres()
         return True
     except Exception as exc:
         logger.error(
