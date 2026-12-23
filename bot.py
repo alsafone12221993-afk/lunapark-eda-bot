@@ -1889,23 +1889,16 @@ async def _get_fleet_http_session(fallback: aiohttp.ClientSession | None = None)
 
 
 async def _recover_fleet_http_session(expected_session: aiohttp.ClientSession) -> None:
-    """Refreshes DNS and only replaces the shared session when no other Fleet request is using it."""
-    global _FLEET_HTTP_SESSION
+    """Refreshes DNS without closing the shared session or disrupting queued requests."""
     async with _FLEET_HTTP_SESSION_LOCK:
         if _FLEET_HTTP_SESSION is not expected_session or expected_session.closed:
             return
-        async with FLEET_METRICS_LOCK:
-            active_requests = sum(int(item.get("active") or 0) for item in FLEET_REQUEST_METRICS.values())
         connector = expected_session.connector
         if connector is not None:
             try:
                 connector.clear_dns_cache()
             except Exception:
                 logger.debug("Fleet DNS cache clear failed", exc_info=True)
-        if active_requests:
-            return
-        _FLEET_HTTP_SESSION = None
-        await expected_session.close()
 
 
 async def _close_fleet_http_session() -> None:
