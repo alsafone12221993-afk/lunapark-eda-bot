@@ -485,7 +485,15 @@ def _load_fleet_response_cache() -> None:
     park_orders = raw.get("park_orders", {})
     driver_month_orders = raw.get("driver_month_orders", {})
     monthly_courier_summaries = raw.get("monthly_courier_summaries", {})
+    miniapp_profiles = raw.get("miniapp_profiles", {})
     sync_state = raw.get("fleet_sync_state", {})
+    if isinstance(miniapp_profiles, dict):
+        for key, item in miniapp_profiles.items():
+            if isinstance(item, dict) and isinstance(item.get("data"), dict):
+                MINIAPP_DRIVER_PROFILE_CACHE[str(key)] = {
+                    "ts": float(item.get("ts") or 0),
+                    "data": item["data"],
+                }
     if isinstance(sync_state, dict):
         for key, item in sync_state.items():
             if isinstance(item, dict):
@@ -570,6 +578,7 @@ def _save_fleet_response_cache() -> None:
                 "park_orders": PARK_ORDERS_CACHE,
                 "driver_month_orders": DRIVER_MONTH_ORDERS_CACHE,
                 "monthly_courier_summaries": MONTHLY_COURIER_SUMMARIES,
+                "miniapp_profiles": MINIAPP_DRIVER_PROFILE_CACHE,
                 "fleet_sync_state": FLEET_SYNC_STATE_CACHE,
             }
         _write_json(FLEET_CACHE_FILE, snapshot)
@@ -10031,6 +10040,8 @@ async def _sync_one_registered_courier(job: dict[str, Any]) -> dict[str, Any]:
         "ts": time.time(),
         "data": driver,
     }
+    if _POSTGRES_POOL is None:
+        _save_fleet_response_cache()
     await _hydrate_courier_cache_from_postgres(park, driver_id)
 
     income_task = asyncio.create_task(
