@@ -2361,6 +2361,81 @@ def _ai_allowed(chat_id: int | str | None) -> bool:
     return True
 
 
+async def _ai_post_json_with_retry(
+    session: aiohttp.ClientSession,
+    url: str,
+    headers: dict[str, str],
+    body: dict[str, Any],
+    provider: str,
+    max_attempts: int = 3,
+) -> dict[str, Any] | None:
+    """Retries transient AI transport errors, HTTP 429 and 5xx responses."""
+    retry_delay = 2.0
+    timeout = aiohttp.ClientTimeout(total=50, connect=12, sock_connect=10, sock_read=40)
+
+    for attempt in range(1, max_attempts + 1):
+        started = time.monotonic()
+        try:
+            async with session.post(url, headers=headers, json=body, timeout=timeout) as resp:
+                response_text = await resp.text()
+                if resp.status == 200:
+                    try:
+                        data = json.loads(response_text)
+                    except (json.JSONDecodeError, TypeError) as exc:
+                        logger.warning(
+                            "ИИ: некорректный JSON provider=%s attempt=%s/%s error=%s",
+                            provider, attempt, max_attempts, type(exc).__name__,
+                        )
+                        return None
+                    return data if isinstance(data, dict) else None
+
+                transient = resp.status == 429 or 500 <= resp.status <= 599
+                if not transient:
+                    logger.warning(
+                        "ИИ: HTTP %s provider=%s response=%s",
+                        resp.status, provider, response_text[:350],
+                    )
+                    return None
+
+                retry_after = retry_delay
+                header = resp.headers.get("Retry-After", "").strip()
+                if header:
+                    try:
+                        retry_after = max(1.0, min(30.0, float(header)))
+                    except (TypeError, ValueError):
+                        try:
+                            retry_at = parsedate_to_datetime(header)
+                            if retry_at.tzinfo is None:
+                                retry_at = retry_at.replace(tzinfo=timezone.utc)
+                            retry_after = max(
+                                1.0,
+                                min(30.0, (retry_at - datetime.now(timezone.utc)).total_seconds()),
+                            )
+                        except (TypeError, ValueError, OverflowError):
+                            pass
+
+                logger.warning(
+                    "ИИ: временный HTTP сбой provider=%s status=%s attempt=%s/%s elapsed_ms=%s",
+                    provider, resp.status, attempt, max_attempts,
+                    int((time.monotonic() - started) * 1000),
+                )
+        except (asyncio.TimeoutError, aiohttp.ClientError) as exc:
+            logger.warning(
+                "ИИ: транспортная ошибка provider=%s attempt=%s/%s type=%s elapsed_ms=%s detail=%r",
+                provider, attempt, max_attempts, type(exc).__name__,
+                int((time.monotonic() - started) * 1000), str(exc)[:160],
+            )
+            retry_after = retry_delay
+
+        if attempt < max_attempts:
+            await asyncio.sleep(
+                min(30.0, retry_after + random.uniform(0.0, min(1.5, retry_after * 0.2)))
+            )
+            retry_delay = min(retry_delay * 2, 12.0)
+
+    return None
+
+
 async def _call_ai(
     user_text: str,
     trusted_context: str = "",
@@ -2383,7 +2458,7 @@ async def _call_ai(
         )
 
     try:
-        timeout = aiohttp.ClientTimeout(total=35, connect=10)
+        timeout = aiohttp.ClientTimeout(total=50, connect=12, sock_connect=10, sock_read=40)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             if AI_PROVIDER == "yandex":
                 if not YANDEX_FOLDER_ID:
@@ -2410,19 +2485,15 @@ async def _call_ai(
                         "filters": {"allowed_domains": ["pro.yandex.ru"]},
                         "search_context_size": "medium",
                     }]
-                async with session.post(
+                data = await _ai_post_json_with_retry(
+                    session,
                     "https://ai.api.cloud.yandex.net/v1/responses",
-                    headers=headers,
-                    json=body,
-                ) as resp:
-                    if resp.status != 200:
-                        error_text = (await resp.text())[:500]
-                        logger.warning(
-                            "YandexGPT Responses API HTTP %s: %s | folder_id_set=%s | api_key_set=%s",
-                            resp.status, error_text, bool(YANDEX_FOLDER_ID), bool(AI_API_KEY)
-                        )
-                        return None
-                    data = await resp.json()
+                    headers,
+                    body,
+                    provider="yandex",
+                )
+                if not data:
+                    return None
                 answer = str(data.get("output_text") or "").strip()
                 citations = []
                 for item in data.get("output") or []:
@@ -2470,11 +2541,11 @@ async def _call_ai(
                     ],
                 }
                 url = AI_BASE_URL
-            async with session.post(url, headers=headers, json=body) as resp:
-                if resp.status != 200:
-                    logger.warning("ИИ: HTTP %s: %s", resp.status, (await resp.text())[:200])
-                    return None
-                data = await resp.json()
+            data = await _ai_post_json_with_retry(
+                session, url, headers, body, provider=AI_PROVIDER
+            )
+            if not data:
+                return None
             if AI_PROVIDER == "anthropic":
                 parts = [b.get("text", "") for b in (data.get("content") or []) if isinstance(b, dict)]
                 answer = "".join(parts).strip()
@@ -9049,6 +9120,72 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
     )
 
 
+async def _amocrm_get_json(
+    session: aiohttp.ClientSession,
+    url: str,
+    params: dict[str, Any] | None = None,
+    max_attempts: int = 3,
+) -> dict[str, Any] | None:
+    """GET helper with retries for amoCRM throttling, server errors and transport failures."""
+    retry_delay = 1.5
+    timeout = aiohttp.ClientTimeout(total=20, connect=7, sock_connect=5, sock_read=15)
+    for attempt in range(1, max_attempts + 1):
+        started = time.monotonic()
+        try:
+            async with session.get(
+                url,
+                params=params,
+                headers=_amocrm_headers(),
+                timeout=timeout,
+            ) as resp:
+                if resp.status == 200:
+                    try:
+                        payload = await resp.json(content_type=None)
+                    except Exception as exc:
+                        logger.warning(
+                            "amoCRM GET: invalid JSON status=200 attempt=%s/%s error=%s",
+                            attempt, max_attempts, type(exc).__name__,
+                        )
+                        return None
+                    return payload if isinstance(payload, dict) else None
+
+                response_text = (await resp.text())[:250]
+                if resp.status != 429 and not 500 <= resp.status <= 599:
+                    logger.warning(
+                        "amoCRM GET failed: path=%s status=%s response=%s",
+                        urllib.parse.urlsplit(url).path, resp.status, response_text,
+                    )
+                    return None
+
+                retry_after = retry_delay
+                header = resp.headers.get("Retry-After", "").strip()
+                if header:
+                    try:
+                        retry_after = max(1.0, min(30.0, float(header)))
+                    except (TypeError, ValueError):
+                        pass
+                logger.warning(
+                    "amoCRM temporary HTTP failure: path=%s status=%s attempt=%s/%s elapsed_ms=%s",
+                    urllib.parse.urlsplit(url).path, resp.status, attempt, max_attempts,
+                    int((time.monotonic() - started) * 1000),
+                )
+        except (asyncio.TimeoutError, aiohttp.ClientError) as exc:
+            logger.warning(
+                "amoCRM transport failure: path=%s attempt=%s/%s type=%s elapsed_ms=%s detail=%r",
+                urllib.parse.urlsplit(url).path, attempt, max_attempts,
+                type(exc).__name__, int((time.monotonic() - started) * 1000),
+                str(exc)[:140],
+            )
+            retry_after = retry_delay
+
+        if attempt < max_attempts:
+            await asyncio.sleep(
+                min(30.0, retry_after + random.uniform(0.0, min(1.0, retry_after * 0.2)))
+            )
+            retry_delay = min(retry_delay * 2, 10.0)
+    return None
+
+
 async def _fetch_contact_phones_from_amocrm(
     lead_id: str | None = None,
     contact_id: str | None = None,
@@ -9062,40 +9199,69 @@ async def _fetch_contact_phones_from_amocrm(
 
     phones: list[str] = []
     try:
-        async with aiohttp.ClientSession() as session:
-            if not contact_ids and lead_id and str(lead_id).isdigit():
-                async with session.get(
+        timeout = aiohttp.ClientTimeout(total=22, connect=7, sock_connect=5, sock_read=16)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            if lead_id and str(lead_id).isdigit() and not contact_ids:
+                lead_data = await _amocrm_get_json(
+                    session,
                     f"{base_url}/api/v4/leads/{lead_id}",
                     params={"with": "contacts"},
-                    headers=_amocrm_headers(),
-                    timeout=15,
-                ) as lresp:
-                    if lresp.status == 200:
-                        ldata = await lresp.json()
-                        for c in (ldata.get("_embedded") or {}).get("contacts") or []:
-                            if isinstance(c, dict) and c.get("id"):
-                                contact_ids.append(str(c["id"]))
+                )
+                embedded_contacts = ((lead_data or {}).get("_embedded") or {}).get("contacts") or []
+                for contact in embedded_contacts:
+                    if isinstance(contact, dict) and contact.get("id"):
+                        cid = str(contact["id"])
+                        if cid.isdigit() and cid not in contact_ids:
+                            contact_ids.append(cid)
+
+            # Some webhook payloads omit contact_id and the lead response may not
+            # include _embedded.contacts; resolve relationships through the links API.
+            if lead_id and str(lead_id).isdigit() and not contact_ids:
+                links_data = await _amocrm_get_json(
+                    session,
+                    f"{base_url}/api/v4/leads/{lead_id}/links",
+                )
+                links = ((links_data or {}).get("_embedded") or {}).get("links") or []
+                for link in links:
+                    if not isinstance(link, dict):
+                        continue
+                    if str(link.get("to_entity_type") or "").lower() != "contacts":
+                        continue
+                    cid = str(link.get("to_entity_id") or "").strip()
+                    if cid.isdigit() and cid not in contact_ids:
+                        contact_ids.append(cid)
 
             for cid in contact_ids:
-                async with session.get(
+                cdata = await _amocrm_get_json(
+                    session,
                     f"{base_url}/api/v4/contacts/{cid}",
-                    headers=_amocrm_headers(),
-                    timeout=15,
-                ) as cresp:
-                    if cresp.status != 200:
+                )
+                if not cdata:
+                    continue
+                for field in cdata.get("custom_fields_values") or []:
+                    if not isinstance(field, dict):
                         continue
-                    cdata = await cresp.json()
-                    for cf in cdata.get("custom_fields_values") or []:
-                        if not isinstance(cf, dict):
-                            continue
-                        fcode = str(cf.get("field_code") or "").upper()
-                        fname = str(cf.get("field_name") or "").lower()
-                        if fcode == "PHONE" or "телефон" in fname or cf.get("field_id") == CONTACT_FIELD_PHONE_MULTI:
-                            for val in cf.get("values") or []:
-                                if isinstance(val, dict) and val.get("value"):
-                                    phones.append(normalize_phone(str(val["value"])))
+                    field_code = str(field.get("field_code") or "").upper()
+                    field_name = str(field.get("field_name") or "").lower()
+                    if (
+                        field_code == "PHONE"
+                        or "телефон" in field_name
+                        or field.get("field_id") == CONTACT_FIELD_PHONE_MULTI
+                    ):
+                        for value in field.get("values") or []:
+                            if isinstance(value, dict) and value.get("value"):
+                                phone = normalize_phone(str(value["value"]))
+                                if phone and phone not in phones:
+                                    phones.append(phone)
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
-        logger.warning("Не удалось получить телефон контакта из amoCRM: %s", exc)
+        logger.warning("Не удалось получить телефон контакта из amoCRM: %s", type(exc).__name__)
+    if lead_id and not phones:
+        logger.info(
+            "amoCRM: связанные контакты не дали телефон (lead_id=%s contacts_found=%s)",
+            lead_id, len(contact_ids),
+        )
     return phones
 
 
@@ -9129,29 +9295,28 @@ async def _fetch_latest_amocrm_note_text(
         targets.append(f"{base_url}/api/v4/contacts/{contact_id}/notes")
 
     try:
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=22, connect=7, sock_connect=5, sock_read=16)
+        ) as session:
             for url in targets:
-                async with session.get(
+                data = await _amocrm_get_json(
+                    session,
                     url,
                     params={"limit": 10, "order[created_at]": "desc"},
-                    headers=_amocrm_headers(),
-                    timeout=15,
-                ) as resp:
-                    logger.info("amoCRM notes GET %s -> status %s", url, resp.status)
-                    if resp.status != 200:
+                )
+                if not data:
+                    continue
+                notes = data.get("_embedded", {}).get("notes", []) or []
+                for note in notes:
+                    if not isinstance(note, dict):
                         continue
-                    data = await resp.json()
-                    notes = data.get("_embedded", {}).get("notes", []) or []
-                    for n in notes:
-                        if not isinstance(n, dict):
-                            continue
-                        txt = str((n.get("params") or {}).get("text") or n.get("text") or "").strip()
-                        if not txt:
-                            continue
-                        if txt.startswith("Парк: ЛунапаркЕда") or txt.startswith("Обращение по кнопке"):
-                            continue
-                        logger.info("Найдено примечание в amoCRM: %s", txt[:120])
-                        return txt
+                    note_text = str((note.get("params") or {}).get("text") or note.get("text") or "").strip()
+                    if not note_text:
+                        continue
+                    if note_text.startswith("Парк: ЛунапаркЕда") or note_text.startswith("Обращение по кнопке"):
+                        continue
+                    logger.info("Найдено примечание в amoCRM: %s", note_text[:120])
+                    return note_text
     except Exception as exc:
         logger.warning("Не удалось дочитать примечание из amoCRM: %s", exc)
     return ""
