@@ -10287,7 +10287,7 @@ async def handle_adminapp_dashboard(request: web.Request) -> web.Response:
             if not is_superadmin_user(admin_id, admin_id):
                 raise MiniAppRequestError(403, "superadmin_required", "Сбрасывать привязки может только суперадмин.")
             phone_raw = str(payload.get("phone") or "").strip()
-            if len(re.sub(r"\\D", "", phone_raw)) < 10:
+            if len(re.sub(r"\D", "", phone_raw)) < 10:
                 raise MiniAppRequestError(400, "invalid_phone", "Введи полный номер телефона.")
             phone = normalize_phone(phone_raw)
             removed = unbind_phone_owner(phone)
