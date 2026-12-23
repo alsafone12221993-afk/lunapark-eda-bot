@@ -39,7 +39,7 @@ WAZZUP_PUBLIC_URL = os.getenv("WAZZUP_PUBLIC_URL", "").strip().rstrip("/")
 WAZZUP_WEBHOOKS_API_URL = "https://api.wazzup24.com/v3/webhooks"
 AMOCRM_WEBHOOK_SECRET = os.getenv("AMOCRM_WEBHOOK_SECRET", "").strip()
 PORT = int(os.getenv("PORT", "8080"))
-MINI_APP_URL = (os.getenv("MINI_APP_URL", "").strip() or (f"{WAZZUP_PUBLIC_URL}/miniapp" if WAZZUP_PUBLIC_URL else "")).rstrip("/")
+MINI_APP_URL = os.getenv("MINI_APP_URL", "").strip().rstrip("/")
 MINI_APP_MAX_INIT_AGE_SEC = max(60, int(os.getenv("MINI_APP_MAX_INIT_AGE_SEC", "86400")))
 
 YANDEX_API_KEY = os.getenv("YANDEX_API_KEY", "").strip()
@@ -8129,8 +8129,16 @@ async def handle_miniapp_stats(request: web.Request) -> web.Response:
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
 
-        income_result: Any = income_task.result() if income_task in done else TimeoutError("income_timeout")
-        stats_result: Any = stats_task.result() if stats_task in done else TimeoutError("stats_timeout")
+        def _safe_task_result(task: asyncio.Task, timeout_code: str) -> Any:
+            if task not in done:
+                return TimeoutError(timeout_code)
+            try:
+                return task.result()
+            except Exception as exc:
+                return exc
+
+        income_result: Any = _safe_task_result(income_task, "income_timeout")
+        stats_result: Any = _safe_task_result(stats_task, "stats_timeout")
 
         warnings: list[str] = []
         if isinstance(income_result, BaseException):
@@ -8373,26 +8381,22 @@ async def on_startup(app: web.Application) -> None:
     if MINI_APP_URL and TELEGRAM_BOT_TOKEN:
         if MINI_APP_URL.startswith("https://"):
             try:
+                # Отдельная кнопка меню не нужна: вход в Mini App находится
+                # на привычных кнопках «Моя статистика» и «Доход в парке».
                 async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session:
                     menu_result = await tg_api(
                         session,
                         "setChatMenuButton",
-                        {
-                            "menu_button": {
-                                "type": "web_app",
-                                "text": "Личный кабинет",
-                                "web_app": {"url": MINI_APP_URL},
-                            }
-                        },
+                        {"menu_button": {"type": "default"}},
                     )
                 if menu_result.get("ok"):
-                    logger.info("Telegram Mini App: кнопка меню настроена (%s)", MINI_APP_URL)
+                    logger.info("Telegram Mini App: отдельная кнопка меню отключена; используются кнопки статистики и дохода")
                 else:
-                    logger.warning("Telegram Mini App: setChatMenuButton отклонён: %s", menu_result.get("description"))
+                    logger.warning("Telegram Mini App: не удалось сбросить отдельную кнопку меню: %s", menu_result.get("description"))
             except Exception as exc:
-                logger.warning("Telegram Mini App: не удалось настроить кнопку меню: %s", type(exc).__name__)
+                logger.warning("Telegram Mini App: ошибка сброса кнопки меню: %s", type(exc).__name__)
         else:
-            logger.error("MINI_APP_URL должен начинаться с https://; кнопка Mini App не настроена")
+            logger.error("MINI_APP_URL должен начинаться с https://; кнопки Mini App не настроены")
 
     if WAZZUP_ENABLED:
         if not WAZZUP_API_KEY or not WAZZUP_CHANNEL_ID:
