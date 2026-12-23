@@ -68,4 +68,5 @@ jobs:
           grep -q 'Instrument Serif' miniapp/app.css
           grep -q 'DM Mono' miniapp/app.css
           grep -q 'Manrope' miniapp/index.html
-          ! grep -qi 'итоги 2026' bot.py
+          ! grep -q 'show_courier_2026_summary' bot.py
+          ! grep -q 'YEAR_2026_CACHE_FILE' bot.py
