@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+from email.utils import parsedate_to_datetime
 import hmac
 import json
 import logging
@@ -4210,10 +4211,19 @@ async def _notify_fleet_circuit_open(group: str, cooldown: int, reason: str) -> 
         logger.exception("Не удалось отправить администратору уведомление о Circuit Breaker")
 
 
-async def _fleet_retry_sleep(delay: float, attempt: int) -> None:
-    # Full jitter avoids synchronized retries from multiple bot workers.
-    ceiling = max(0.5, min(float(delay), 60.0))
-    await asyncio.sleep(random.uniform(ceiling * 0.5, ceiling))
+async def _fleet_retry_sleep(
+    delay: float,
+    attempt: int,
+    respect_retry_after: bool = False,
+) -> None:
+    # Use full jitter for generic failures; never retry earlier than Retry-After.
+    ceiling = max(0.5, min(float(delay), 300.0))
+    if respect_retry_after:
+        extra_jitter = random.uniform(0.0, min(max(ceiling * 0.15, 0.5), 5.0))
+        wait_seconds = ceiling + extra_jitter
+    else:
+        wait_seconds = random.uniform(ceiling * 0.5, ceiling)
+    await asyncio.sleep(wait_seconds)
 
 
 async def _post_fleet_with_retry(
@@ -4250,6 +4260,7 @@ async def _post_fleet_with_retry(
 
         retryable = False
         retry_after = 0.0
+        respect_retry_after = False
         try:
             semaphore_wait_started = time.monotonic()
             async with semaphore:
@@ -4285,10 +4296,24 @@ async def _post_fleet_with_retry(
                         if resp.status == 429:
                             async with FLEET_METRICS_LOCK:
                                 FLEET_REQUEST_METRICS[group]["http_429"] += 1
-                            header = resp.headers.get("Retry-After", "")
-                            try:
-                                retry_after = max(1.0, float(header)) if header else retry_delay
-                            except (TypeError, ValueError):
+                            header = resp.headers.get("Retry-After", "").strip()
+                            respect_retry_after = bool(header)
+                            if header:
+                                try:
+                                    retry_after = max(1.0, float(header))
+                                except (TypeError, ValueError):
+                                    try:
+                                        retry_at = parsedate_to_datetime(header)
+                                        if retry_at.tzinfo is None:
+                                            retry_at = retry_at.replace(tzinfo=timezone.utc)
+                                        retry_after = max(
+                                            1.0,
+                                            (retry_at - datetime.now(timezone.utc)).total_seconds(),
+                                        )
+                                    except (TypeError, ValueError, OverflowError):
+                                        retry_after = retry_delay
+                                        respect_retry_after = False
+                            else:
                                 retry_after = retry_delay
                             retryable = True
                             last_err = "HTTP 429"
@@ -4347,7 +4372,11 @@ async def _post_fleet_with_retry(
                 _fleet_circuit_failure(group, last_err)
                 break
             # The semaphore has already been released before sleeping.
-            await _fleet_retry_sleep(retry_after or retry_delay, attempt)
+            await _fleet_retry_sleep(
+                retry_after or retry_delay,
+                attempt,
+                respect_retry_after=respect_retry_after,
+            )
             retry_delay = min(retry_delay * 2, 20.0)
             continue
 
