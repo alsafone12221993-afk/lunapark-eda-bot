@@ -589,7 +589,7 @@ FLEET_MISC_SEMAPHORE = asyncio.Semaphore(FLEET_MISC_CONCURRENCY)
 FLEET_REQUEST_METRICS: dict[str, dict[str, int]] = defaultdict(
     lambda: {
         "active": 0, "peak": 0, "requests": 0, "timeouts": 0,
-        "retry_success": 0, "http_5xx": 0, "semaphore_wait_ms": 0,
+        "retry_success": 0, "http_5xx": 0, "http_429": 0, "semaphore_wait_ms": 0,
         "request_time_ms": 0,
     }
 )
@@ -1655,9 +1655,9 @@ async def fleet_metrics_worker() -> None:
                 avg_wait = metric.get("semaphore_wait_ms", 0) / requests if requests else 0
                 avg_request = metric.get("request_time_ms", 0) / requests if requests else 0
                 logger.info(
-                    "Fleet API metrics: group=%s requests=%s timeouts=%s http_5xx=%s retry_success=%s peak=%s active=%s avg_semaphore_wait_ms=%.1f avg_request_ms=%.1f",
-                    group, requests, metric.get("timeouts", 0), metric.get("http_5xx", 0),
-                    metric.get("retry_success", 0), metric.get("peak", 0),
+                    "Fleet API metrics: group=%s requests=%s timeouts=%s http_429=%s http_5xx=%s retry_success=%s peak=%s active=%s avg_semaphore_wait_ms=%.1f avg_request_ms=%.1f",
+                    group, requests, metric.get("timeouts", 0), metric.get("http_429", 0),
+                    metric.get("http_5xx", 0), metric.get("retry_success", 0), metric.get("peak", 0),
                     metric.get("active", 0), avg_wait, avg_request,
                 )
         except asyncio.CancelledError:
@@ -1774,6 +1774,7 @@ def kb_admin_menu(is_superadmin: bool = False) -> dict[str, Any]:
         ["🗓 Период", "📣 Массовая рассылка"],
         ["🔥 Проверить спрос"],
         ["🩺 Состояние API"],
+        ["🔄 Синхронизация Fleet"],
         ["👥 Пользователи бота"],
     ]
     if is_superadmin:
@@ -4282,6 +4283,8 @@ async def _post_fleet_with_retry(
                         )
 
                         if resp.status == 429:
+                            async with FLEET_METRICS_LOCK:
+                                FLEET_REQUEST_METRICS[group]["http_429"] += 1
                             header = resp.headers.get("Retry-After", "")
                             try:
                                 retry_after = max(1.0, float(header)) if header else retry_delay
@@ -7594,8 +7597,11 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
             await tg_send_text(chat_id, f"Номер {target_p} не был привязан.", reply_markup=kb_admin_menu(True))
         return
 
-    if raw_text.strip().lower() in ("/fleet_sync", "/fleetstatus", "/fleet_status") and is_adm:
-        await tg_send_text(chat_id, await build_fleet_sync_status_text())
+    if (
+        raw_text.strip().lower() in ("/fleet_sync", "/fleetstatus", "/fleet_status")
+        or normalize_choice_text(raw_text) in ("синхронизация fleet", "fleet sync")
+    ) and is_adm:
+        await tg_send_text(chat_id, await build_fleet_sync_status_text(), reply_markup=kb_admin_menu(is_super))
         return
 
     if raw_text.startswith("/diag_km") and is_super:
@@ -10131,7 +10137,7 @@ async def build_fleet_sync_status_text() -> str:
     lines += ["", "Fleet API за время работы процесса:"]
     for group, item in sorted(metrics.items()):
         lines.append(
-            f"• {group}: запросов {item.get('requests', 0)}, тайм-аутов {item.get('timeouts', 0)}, 5xx {item.get('http_5xx', 0)}, повторов успешных {item.get('retry_success', 0)}"
+            f"• {group}: запросов {item.get('requests', 0)}, тайм-аутов {item.get('timeouts', 0)}, 429 {item.get('http_429', 0)}, 5xx {item.get('http_5xx', 0)}, повторов успешных {item.get('retry_success', 0)}"
         )
     open_circuits = [
         f"{name} ({max(0, int(state.get('opened_until', 0) - time.monotonic()))}с)"
