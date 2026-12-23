@@ -21,7 +21,10 @@
     refreshing: false,
     statsLoaded: false,
     statsLoading: false,
-    statsError: null
+    statsError: null,
+    lastDataRefreshAt: 0,
+    autoRefreshing: false,
+    autoRefreshError: null
   };
 
   const GUIDE_TOPICS = [
@@ -177,6 +180,8 @@
       state.data.bonus = result.bonus || {};
       state.data.statsWarnings = result.warnings || [];
       state.statsLoaded = true;
+      state.lastDataRefreshAt = Date.now();
+      state.autoRefreshError = null;
     } catch (error) {
       state.statsError = error;
     } finally {
@@ -580,6 +585,52 @@
     }
   });
 
+  async function refreshOpenCabinet() {
+    if (!state.data || state.loading || state.statsLoading || state.adjustmentsLoading ||
+        state.aiLoading || state.autoRefreshing || document.visibilityState === "hidden") {
+      return;
+    }
+    state.autoRefreshing = true;
+    state.autoRefreshError = null;
+    try {
+      const results = await Promise.all([
+        requestApi("/api/miniapp/bootstrap"),
+        requestApi("/api/miniapp/stats")
+      ]);
+      const freshProfile = results[0];
+      const freshStats = results[1];
+      state.data = Object.assign({}, state.data, freshProfile);
+      state.data.income = freshStats.income || {};
+      state.data.stats = freshStats.stats || {};
+      state.data.bonus = freshStats.bonus || {};
+      state.data.statsWarnings = freshStats.warnings || [];
+      state.statsLoaded = true;
+      state.lastDataRefreshAt = Date.now();
+    } catch (error) {
+      state.autoRefreshError = error;
+      console.warn("LUNAPARK Mini App auto-refresh:", error && error.message ? error.message : error);
+    } finally {
+      state.autoRefreshing = false;
+      if (state.view === "home" || state.view === "stats" || state.view === "profile") {
+        render();
+      }
+    }
+  }
+
+  function scheduleAutoRefresh() {
+    window.setInterval(function () {
+      if (Date.now() - state.lastDataRefreshAt >= 5 * 60 * 1000) {
+        void refreshOpenCabinet();
+      }
+    }, 30 * 1000);
+    document.addEventListener("visibilitychange", function () {
+      if (document.visibilityState === "visible" &&
+          Date.now() - state.lastDataRefreshAt >= 5 * 60 * 1000) {
+        void refreshOpenCabinet();
+      }
+    });
+  }
+
   if (tg && tg.onEvent) {
     tg.onEvent("themeChanged", applyDarkTheme);
     if (tg.BackButton) {
@@ -587,5 +638,6 @@
     }
   }
   applyDarkTheme();
+  scheduleAutoRefresh();
   loadDashboard();
 })();
