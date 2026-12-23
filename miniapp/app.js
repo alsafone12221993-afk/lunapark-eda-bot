@@ -296,6 +296,18 @@
     }
     const d = state.data;
     const stats = d.stats || {};
+    const bonus = d.bonus || {};
+    let bonusHtml = "";
+    if (bonus.visible) {
+      const done = Number(bonus.done || 0);
+      const goal = Math.max(1, Number(bonus.goal_orders || 1));
+      const width = Math.min(100, Math.round(done / goal * 100));
+      bonusHtml = '<section class="section"><div class="promo-card"><div class="promo-top"><div class="promo-title">🎁 Бонус за заказы</div>' +
+        '<div class="promo-reward">+' + money(bonus.reward) + '</div></div>' +
+        '<div class="promo-text">' + escapeHtml(bonus.status_text || "") + '</div>' +
+        '<div class="progress-track"><div class="progress-fill" style="width:' + width + '%"></div></div>' +
+        '<div class="progress-caption"><span>' + done + ' из ' + goal + ' заказов</span><span>' + width + '%</span></div></div></section>';
+    }
     const periods = stats.periods || {};
     const p = periods[state.period] || {};
     const labels = { day: "Сегодня", week: "7 дней", month: "30 дней" };
@@ -306,6 +318,7 @@
     const warnings = Array.isArray(d.statsWarnings) && d.statsWarnings.length
       ? '<div class="info-note">Часть данных пока недоступна. Можно повторить загрузку позже.</div>' : "";
     return renderTopbar() + '<h1 class="view-title">Моя статистика</h1>' +
+      bonusHtml +
       '<div class="period-switch">' +
       '<button data-period="day" class="' + (state.period === "day" ? "active" : "") + '">Сегодня</button>' +
       '<button data-period="week" class="' + (state.period === "week" ? "active" : "") + '">7 дней</button>' +
