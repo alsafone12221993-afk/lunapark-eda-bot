@@ -10158,11 +10158,37 @@ async def fleet_courier_sync_worker(worker_number: int) -> None:
             try:
                 result = await _sync_one_registered_courier(job)
                 await _finish_fleet_sync_job(job, True)
-                logger.info(
-                    "Fleet background sync OK: worker=%s driver=%s income=%s orders=%s transactions=%s cached_orders=%s",
-                    worker_number, result["driver_id"], result["income_ok"],
-                    result["orders_ok"], result["transactions"], result["orders"],
-                )
+                if result["income_ok"] and result["orders_ok"]:
+                    logger.info(
+                        "Fleet background sync OK: worker=%s driver=%s income=%s orders=%s transactions=%s cached_orders=%s",
+                        worker_number, result["driver_id"], result["income_ok"],
+                        result["orders_ok"], result["transactions"], result["orders"],
+                    )
+                else:
+                    partial_error = (
+                        "partial sync: "
+                        + ("" if result["income_ok"] else "transactions_unavailable ")
+                        + ("" if result["orders_ok"] else "orders_unavailable")
+                    ).strip()
+                    if _POSTGRES_POOL is not None:
+                        await _POSTGRES_POOL.execute(
+                            """
+                            UPDATE fleet_courier_sync_state
+                            SET last_error=$3, updated_at=NOW()
+                            WHERE park_id=$1 AND driver_id=$2
+                            """,
+                            park_id, driver_id, partial_error,
+                        )
+                    else:
+                        cache_key = str(job.get("_cache_key") or f"{park_id}:{driver_id}")
+                        state = FLEET_SYNC_STATE_CACHE.setdefault(cache_key, dict(job))
+                        state["last_error"] = partial_error
+                        FLEET_SYNC_STATE_CACHE[cache_key] = state
+                        _save_fleet_response_cache()
+                    logger.warning(
+                        "Fleet background sync partial: worker=%s driver=%s income=%s orders=%s",
+                        worker_number, driver_id, result["income_ok"], result["orders_ok"],
+                    )
             except asyncio.CancelledError:
                 await _finish_fleet_sync_job(job, False, "worker_cancelled")
                 raise
@@ -10196,7 +10222,7 @@ async def build_fleet_sync_status_text() -> str:
                     COUNT(*) FILTER (WHERE last_sync_at >= NOW() - INTERVAL '15 minutes') AS fresh_15m,
                     COUNT(*) FILTER (WHERE next_sync_at <= NOW() AND (lease_until IS NULL OR lease_until < NOW())) AS due,
                     COUNT(*) FILTER (WHERE lease_until >= NOW()) AS leased,
-                    COUNT(*) FILTER (WHERE fail_count > 0) AS with_errors,
+                    COUNT(*) FILTER (WHERE fail_count > 0 OR last_error IS NOT NULL) AS with_errors,
                     MAX(last_sync_at) AS last_success
                 FROM fleet_courier_sync_state
                 """
