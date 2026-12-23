@@ -565,6 +565,12 @@ FLEET_REQUEST_METRICS: dict[str, dict[str, int]] = defaultdict(
 )
 FLEET_METRICS_LOCK = asyncio.Lock()
 
+# Circuit breaker protects Fleet API during outages and repeated rate limits.
+FLEET_CIRCUIT_FAILURE_THRESHOLD = max(3, int(os.getenv("FLEET_CIRCUIT_FAILURE_THRESHOLD", "5")))
+FLEET_CIRCUIT_COOLDOWN_SEC = max(15, int(os.getenv("FLEET_CIRCUIT_COOLDOWN_SEC", "45")))
+FLEET_CIRCUIT_MAX_COOLDOWN_SEC = max(60, int(os.getenv("FLEET_CIRCUIT_MAX_COOLDOWN_SEC", "300")))
+FLEET_CIRCUIT_STATE: dict[str, dict[str, Any]] = {}
+
 # PostgreSQL хранит долговременный снимок Fleet-кэша. JSON-файл остаётся
 # резервной копией и механизмом миграции существующих данных.
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
@@ -3280,6 +3286,52 @@ def _yandex_headers(park: dict[str, str]) -> dict[str, str]:
     }
 
 
+def _fleet_circuit_is_open(group: str) -> tuple[bool, float]:
+    state = FLEET_CIRCUIT_STATE.get(group) or {}
+    until = float(state.get("opened_until") or 0)
+    remaining = until - time.monotonic()
+    if remaining > 0:
+        return True, remaining
+    if until:
+        state["opened_until"] = 0.0
+        state["failures"] = 0
+        FLEET_CIRCUIT_STATE[group] = state
+    return False, 0.0
+
+
+def _fleet_circuit_success(group: str) -> None:
+    state = FLEET_CIRCUIT_STATE.setdefault(group, {})
+    state["failures"] = 0
+    state["opened_until"] = 0.0
+    state["cooldown"] = FLEET_CIRCUIT_COOLDOWN_SEC
+
+
+def _fleet_circuit_failure(group: str, reason: str) -> None:
+    state = FLEET_CIRCUIT_STATE.setdefault(group, {})
+    failures = int(state.get("failures") or 0) + 1
+    state["failures"] = failures
+    if failures < FLEET_CIRCUIT_FAILURE_THRESHOLD:
+        return
+    previous = int(state.get("cooldown") or FLEET_CIRCUIT_COOLDOWN_SEC)
+    cooldown = min(
+        FLEET_CIRCUIT_MAX_COOLDOWN_SEC,
+        max(FLEET_CIRCUIT_COOLDOWN_SEC, previous * 2 if state.get("opened_until") else previous),
+    )
+    state["cooldown"] = cooldown
+    state["opened_until"] = time.monotonic() + cooldown
+    state["last_reason"] = reason
+    logger.error(
+        "Fleet circuit OPEN: group=%s cooldown_sec=%s failures=%s reason=%s",
+        group, cooldown, failures, reason,
+    )
+
+
+async def _fleet_retry_sleep(delay: float, attempt: int) -> None:
+    # Full jitter avoids synchronized retries from multiple bot workers.
+    ceiling = max(0.5, min(float(delay), 60.0))
+    await asyncio.sleep(random.uniform(ceiling * 0.5, ceiling))
+
+
 async def _post_fleet_with_retry(
     session: aiohttp.ClientSession,
     park: dict[str, str],
@@ -3292,8 +3344,16 @@ async def _post_fleet_with_retry(
     http_session = await _get_fleet_http_session(session)
     group = _fleet_request_group(path)
     semaphore = _fleet_semaphore(path)
-    last_err = ""
-    had_retryable_failure = False
+    max_attempts = max(1, min(int(max_attempts), 6))
+    last_err = "Fleet API request failed"
+    retry_delay = 1.5
+
+    is_open, remaining = _fleet_circuit_is_open(group)
+    if is_open:
+        raise RuntimeError(
+            f"Fleet API circuit is open for {group}; retry in {remaining:.1f}s"
+        )
+
     for attempt in range(max_attempts):
         request_params = None
         request_payload = payload
@@ -3303,6 +3363,9 @@ async def _post_fleet_with_retry(
                 "park_id": str(park.get("park_id") or ""),
             }
             request_payload = None
+
+        retryable = False
+        retry_after = 0.0
         try:
             semaphore_wait_started = time.monotonic()
             async with semaphore:
@@ -3328,75 +3391,81 @@ async def _post_fleet_with_retry(
                         request_elapsed_ms = int((time.monotonic() - request_started) * 1000)
                         async with FLEET_METRICS_LOCK:
                             FLEET_REQUEST_METRICS[group]["request_time_ms"] += request_elapsed_ms
+
                         logger.info(
                             "Fleet API response: group=%s active=%s peak=%s endpoint=%s status=%s attempt=%s/%s semaphore_wait_ms=%s request_ms=%s body_preview=%r",
                             group, active_now, peak_now, path, resp.status, attempt + 1,
                             max_attempts, semaphore_wait_ms, request_elapsed_ms, response_text[:350],
                         )
+
                         if resp.status == 429:
-                            retry_after_hdr = resp.headers.get("Retry-After")
+                            header = resp.headers.get("Retry-After", "")
                             try:
-                                wait_sec = max(1.5, float(retry_after_hdr)) if retry_after_hdr else 1.5 * (2 ** attempt)
+                                retry_after = max(1.0, float(header)) if header else retry_delay
                             except (TypeError, ValueError):
-                                wait_sec = 1.5 * (2 ** attempt)
+                                retry_after = retry_delay
+                            retryable = True
                             last_err = "HTTP 429"
-                            had_retryable_failure = True
-                            logger.warning(
-                                "Fleet API rate limit: group=%s endpoint=%s attempt=%s/%s retry_after=%s",
-                                group, path, attempt + 1, max_attempts, wait_sec,
-                            )
-                            if attempt + 1 < max_attempts:
-                                await asyncio.sleep(wait_sec)
-                                continue
-                            break
-                        if resp.status == 403:
+                        elif 500 <= resp.status <= 599:
+                            retryable = True
+                            retry_after = retry_delay
+                            last_err = f"HTTP {resp.status}"
+                            async with FLEET_METRICS_LOCK:
+                                FLEET_REQUEST_METRICS[group]["http_5xx"] += 1
+                        elif resp.status == 403:
                             logger.error(
                                 "Fleet API authorization rejected: endpoint=%s park_id_present=%s client_id_present=%s fleet_key_present=%s",
                                 path, bool(park.get("park_id")), bool(park.get("client_id")), bool(park.get("api_key")),
                             )
-                            raise RuntimeError(f"Fleet API HTTP 403 on {path}: access denied; response={response_text[:350]!r}")
-                        if 500 <= resp.status <= 599:
-                            last_err = f"HTTP {resp.status}"
-                            had_retryable_failure = True
-                            async with FLEET_METRICS_LOCK:
-                                FLEET_REQUEST_METRICS[group]["http_5xx"] += 1
-                            logger.warning(
-                                "Fleet API server error: group=%s endpoint=%s status=%s attempt=%s/%s",
-                                group, path, resp.status, attempt + 1, max_attempts,
+                            raise RuntimeError(
+                                f"Fleet API HTTP 403 on {path}: access denied; response={response_text[:350]!r}"
                             )
-                            if attempt + 1 < max_attempts:
-                                await asyncio.sleep(min(2 ** attempt, 8) + random.uniform(0, 0.5))
-                                continue
-                            break
-                        if resp.status != 200:
-                            raise RuntimeError(f"Fleet API HTTP {resp.status} on {path}: {response_text[:350]!r}")
-                        try:
-                            result = json.loads(response_text)
-                        except (json.JSONDecodeError, TypeError) as exc:
-                            logger.exception("Fleet API returned invalid JSON: endpoint=%s exception_type=%s exception=%r", path, type(exc).__name__, exc)
-                            raise RuntimeError(f"Fleet API invalid JSON on {path}: {type(exc).__name__}: {exc!r}") from exc
-                        if had_retryable_failure:
-                            async with FLEET_METRICS_LOCK:
-                                FLEET_REQUEST_METRICS[group]["retry_success"] += 1
-                            logger.info("Fleet API retry succeeded: group=%s endpoint=%s attempt=%s/%s", group, path, attempt + 1, max_attempts)
-                        return result
+                        elif resp.status != 200:
+                            raise RuntimeError(
+                                f"Fleet API HTTP {resp.status} on {path}: {response_text[:350]!r}"
+                            )
+                        else:
+                            try:
+                                result = json.loads(response_text)
+                            except (json.JSONDecodeError, TypeError) as exc:
+                                raise RuntimeError(
+                                    f"Fleet API invalid JSON on {path}: {type(exc).__name__}: {exc!r}"
+                                ) from exc
+                            _fleet_circuit_success(group)
+                            if attempt:
+                                async with FLEET_METRICS_LOCK:
+                                    FLEET_REQUEST_METRICS[group]["retry_success"] += 1
+                                logger.info(
+                                    "Fleet API retry succeeded: group=%s endpoint=%s attempt=%s/%s",
+                                    group, path, attempt + 1, max_attempts,
+                                )
+                            return result
                 finally:
                     async with FLEET_METRICS_LOCK:
-                        FLEET_REQUEST_METRICS[group]["active"] = max(0, FLEET_REQUEST_METRICS[group]["active"] - 1)
+                        FLEET_REQUEST_METRICS[group]["active"] = max(
+                            0, FLEET_REQUEST_METRICS[group]["active"] - 1
+                        )
         except (asyncio.TimeoutError, aiohttp.ClientError) as exc:
+            retryable = True
+            retry_after = retry_delay
             last_err = f"{type(exc).__name__}: {exc!r}"
-            had_retryable_failure = True
             async with FLEET_METRICS_LOCK:
                 FLEET_REQUEST_METRICS[group]["timeouts"] += 1
             logger.warning(
-                "Fleet API transport failure: group=%s endpoint=%s attempt=%s/%s exception_type=%s exception=%r",
-                group, path, attempt + 1, max_attempts, type(exc).__name__, exc,
+                "Fleet API transport failure: group=%s endpoint=%s attempt=%s/%s exception_type=%s",
+                group, path, attempt + 1, max_attempts, type(exc).__name__,
             )
-            if attempt + 1 < max_attempts:
-                await asyncio.sleep(min(2 ** attempt, 8) + random.uniform(0, 0.5))
-                continue
-            raise RuntimeError(f"Fleet API transport failure on {path}: {type(exc).__name__}: {exc!r}") from exc
-    raise RuntimeError(last_err or "Fleet API request failed")
+
+        if retryable:
+            if attempt + 1 >= max_attempts:
+                _fleet_circuit_failure(group, last_err)
+                break
+            # The semaphore has already been released before sleeping.
+            await _fleet_retry_sleep(retry_after or retry_delay, attempt)
+            retry_delay = min(retry_delay * 2, 20.0)
+            continue
+
+    raise RuntimeError(last_err)
 
 
 async def _fetch_drivers_page(
