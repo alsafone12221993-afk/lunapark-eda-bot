@@ -9364,6 +9364,45 @@ async def _miniapp_context(
             if not refresh_profile and 0 <= cache_age < MINIAPP_DRIVER_PROFILE_TTL_SEC:
                 driver = cached_driver
 
+        if driver is None and _POSTGRES_POOL is not None:
+            try:
+                stored_row = await _POSTGRES_POOL.fetchrow(
+                    """
+                    SELECT profile_payload, updated_at
+                    FROM fleet_couriers
+                    WHERE park_id=$1 AND driver_id=$2
+                    """,
+                    saved_park_id, saved_driver_id,
+                )
+                if stored_row:
+                    stored_profile = stored_row["profile_payload"]
+                    if isinstance(stored_profile, str):
+                        stored_profile = json.loads(stored_profile)
+                    if (
+                        isinstance(stored_profile, dict)
+                        and normalize_phone(str(stored_profile.get("phone") or "")) == phone
+                    ):
+                        cached_driver = dict(stored_profile)
+                        profile_age = (
+                            (datetime.now(timezone.utc) - stored_row["updated_at"]).total_seconds()
+                            if stored_row["updated_at"] else float("inf")
+                        )
+                        if 0 <= profile_age <= FLEET_SYNC_ACTIVE_INTERVAL_SEC + 60:
+                            driver = cached_driver
+                            MINIAPP_DRIVER_PROFILE_CACHE[profile_cache_key] = {
+                                "ts": time.time(),
+                                "data": driver,
+                            }
+                            logger.info(
+                                "Mini App: профиль прочитан из PostgreSQL driver=%s age_sec=%s",
+                                saved_driver_id, int(profile_age),
+                            )
+            except Exception as db_exc:
+                logger.warning(
+                    "Mini App: не удалось прочитать профиль из PostgreSQL driver=%s error=%s",
+                    saved_driver_id, type(db_exc).__name__,
+                )
+
         if driver is None:
             park = get_park_by_id(saved_park_id)
             try:
