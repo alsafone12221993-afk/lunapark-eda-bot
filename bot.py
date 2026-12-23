@@ -415,7 +415,7 @@ THERMOBOX_TEXT = (
 SUPPORT_PHONE_DISPLAY = "+7 (999) 515-70-42"
 INCOME_CACHE: dict[str, dict[str, Any]] = {}
 INCOME_TTL_SEC = 300
-ORDER_DISTANCES_FILE = "order_distances.json"
+ORDER_DISTANCES_FILE = _data_file("order_distances.json")
 # Сколько заказов без расстояния за одно обновление статистики догружаем через трек заказа.
 TRACK_FETCH_LIMIT = int(os.getenv("TRACK_FETCH_LIMIT", "20"))
 PROFILE_READY_DELAY_SEC = 360
@@ -926,11 +926,6 @@ async def _refresh_fleet_courier_roster(force: bool = False) -> None:
                             phone = EXCLUDED.phone,
                             work_status = EXCLUDED.work_status,
                             last_seen_at = EXCLUDED.last_seen_at,
-                            next_sync_at = CASE
-                                WHEN EXCLUDED.last_seen_at IS DISTINCT FROM fleet_courier_sync_state.last_seen_at
-                                THEN LEAST(fleet_courier_sync_state.next_sync_at, NOW())
-                                ELSE fleet_courier_sync_state.next_sync_at
-                            END,
                             updated_at = NOW()
                         """,
                         rows,
@@ -3984,6 +3979,7 @@ def _fleet_circuit_is_open(group: str) -> tuple[bool, float]:
 def _fleet_circuit_success(group: str) -> None:
     state = FLEET_CIRCUIT_STATE.setdefault(group, {})
     state["failures"] = 0
+    state["open_count"] = 0
     state["opened_until"] = 0.0
     state["cooldown"] = FLEET_CIRCUIT_COOLDOWN_SEC
 
@@ -3994,11 +3990,12 @@ def _fleet_circuit_failure(group: str, reason: str) -> None:
     state["failures"] = failures
     if failures < FLEET_CIRCUIT_FAILURE_THRESHOLD:
         return
-    previous = int(state.get("cooldown") or FLEET_CIRCUIT_COOLDOWN_SEC)
+    open_count = int(state.get("open_count") or 0) + 1
     cooldown = min(
         FLEET_CIRCUIT_MAX_COOLDOWN_SEC,
-        max(FLEET_CIRCUIT_COOLDOWN_SEC, previous * 2 if state.get("opened_until") else previous),
+        FLEET_CIRCUIT_COOLDOWN_SEC * (2 ** min(open_count - 1, 6)),
     )
+    state["open_count"] = open_count
     state["cooldown"] = cooldown
     state["opened_until"] = time.monotonic() + cooldown
     state["last_reason"] = reason
