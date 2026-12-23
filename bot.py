@@ -3698,7 +3698,8 @@ async def _get_cached_driver_month_orders(
 
         last_full_sync = float((cached or {}).get("last_full_sync") or 0)
         full_sync_due = (
-            not isinstance(cached, dict)
+            is_closed_month
+            or not isinstance(cached, dict)
             or not last_full_sync
             or now_ts - last_full_sync >= MONTH_ORDER_FULL_SYNC_TTL_SEC
         )
@@ -3951,6 +3952,75 @@ async def _get_driver_orders_stats(
         }
         DRIVER_STATS_CACHE[cache_key] = {"ts": now_mono, "data": result}
         return result
+
+
+def _courier_distance_verb(transport_type: str) -> str:
+    low = str(transport_type or "").strip().lower()
+    if any(token in low for token in ("пеш", "пешеход", "foot", "walk", "pedestrian")):
+        return "прошёл"
+    return "проехал"
+
+
+def _store_monthly_courier_summaries(
+    park: dict[str, str],
+    driver: dict[str, Any],
+    stats: dict[str, Any],
+    income: dict[str, Any],
+) -> None:
+    """Сохраняет помесячные итоги курьера для будущего экрана «Итоги месяца»."""
+    park_id = str(park.get("park_id") or driver.get("park_id") or "")
+    driver_id = str(driver.get("id") or "")
+    if not park_id or not driver_id:
+        return
+
+    transport_type = str(
+        driver.get("category") or driver.get("transport_hint") or "Курьер"
+    ).strip()
+    monthly_orders = stats.get("monthly") if isinstance(stats.get("monthly"), dict) else {}
+    monthly_income = income.get("monthly_totals") if isinstance(income.get("monthly_totals"), dict) else {}
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    for month_key, order_data in monthly_orders.items():
+        if not isinstance(order_data, dict):
+            continue
+        cache_key = f"{park_id}:{driver_id}:{month_key}"
+        previous = MONTHLY_COURIER_SUMMARIES.get(cache_key, {})
+        record = dict(previous) if isinstance(previous, dict) else {}
+
+        if stats.get("ok"):
+            record.update({
+                "orders": int(order_data.get("orders") or 0),
+                "order_amount_rub": round(_safe_float(order_data.get("order_amount")), 2),
+                "distance_km": round(_safe_float(order_data.get("km")), 1),
+                "distance_missing_orders": int(order_data.get("km_missing") or 0),
+                "distance_estimated_orders": int(order_data.get("km_est") or 0),
+                "orders_stale": bool(order_data.get("stale") or stats.get("stale")),
+                "orders_collected": True,
+            })
+
+        if month_key in monthly_income:
+            record.update({
+                "earned_rub": round(_safe_float(monthly_income.get(month_key)), 2),
+                "income_stale": bool(income.get("stale")),
+                "income_collected": True,
+            })
+
+        record.update({
+            "month": str(month_key),
+            "park_id": park_id,
+            "driver_id": driver_id,
+            "transport_type": transport_type,
+            "distance_verb": _courier_distance_verb(transport_type),
+            "updated_at": now_iso,
+        })
+        MONTHLY_COURIER_SUMMARIES[cache_key] = record
+
+    if monthly_orders:
+        _save_fleet_response_cache()
+        logger.info(
+            "Monthly courier summaries saved: driver=%s months=%s",
+            driver_id, ",".join(sorted(str(key) for key in monthly_orders)),
+        )
 
 
 def _format_dt_human(raw_dt: str) -> str:
