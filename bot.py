@@ -9719,6 +9719,16 @@ async def on_startup(app: web.Application) -> None:
     app["demand_worker"] = asyncio.create_task(demand_monitor_worker())
     app["fleet_metrics_worker"] = asyncio.create_task(fleet_metrics_worker())
 
+    if _POSTGRES_POOL is None:
+        logger.warning(
+            "Fleet background sync: PostgreSQL недоступен; включён локальный JSON-режим. "
+            "Для нескольких экземпляров приложения требуется PostgreSQL и постоянное хранилище."
+        )
+    await _refresh_fleet_courier_roster(force=True)
+    for worker_number in range(FLEET_SYNC_WORKERS):
+        task_key = f"fleet_sync_worker_{worker_number + 1}"
+        app[task_key] = asyncio.create_task(fleet_courier_sync_worker(worker_number + 1))
+
     if MINI_APP_URL and TELEGRAM_BOT_TOKEN:
         if MINI_APP_URL.startswith("https://"):
             try:
@@ -9778,7 +9788,13 @@ async def on_startup(app: web.Application) -> None:
 
 
 async def on_cleanup(app: web.Application) -> None:
-    for task_key in ("polling_task", "delayed_worker", "ephemeral_worker", "demand_worker", "fleet_metrics_worker", "wazzup_webhook_task", "postgres_cache_worker"):
+    worker_keys = [f"fleet_sync_worker_{i + 1}" for i in range(FLEET_SYNC_WORKERS)]
+    cleanup_keys = (
+        "polling_task", "delayed_worker", "ephemeral_worker", "demand_worker",
+        "fleet_metrics_worker", "wazzup_webhook_task", "postgres_cache_worker",
+        *worker_keys,
+    )
+    for task_key in cleanup_keys:
         task = app.get(task_key)
         if task:
             task.cancel()
