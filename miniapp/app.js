@@ -412,7 +412,7 @@
       }
       return;
     }
-    const control = event.target.closest("[data-tab],[data-period],[data-action]");
+    const control = event.target.closest("[data-tab],[data-period],[data-action],[data-guide]");
     if (!control) return;
     if (control.dataset.guide) {
       state.guideId = control.dataset.guide;
