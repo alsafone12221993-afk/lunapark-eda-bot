@@ -370,7 +370,7 @@
       '<section class="section"><div class="section-head"><h2>Доход по операциям</h2></div>' +
       '<div class="metric-grid">' + metric("Сегодня", money((d.income || {}).today), "доход без выводов и налогов") +
       metric("7 дней", money((d.income || {}).week), "с начала недели") +
-      metric("30 дней", money((d.income || {}).month), "последние 30 дней") +
+      metric("С начала месяца", money((d.income || {}).month), "с 1-го числа") +
       metric("Предыдущая неделя", money((d.income || {}).prev_week), "для сравнения") + '</div></section>' +
       '<div class="footnote">Доход и стоимость заказов — разные показатели. Данные могут обновляться с задержкой.</div>';
   }
