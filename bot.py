@@ -9369,6 +9369,23 @@ async def _miniapp_context(
                         saved_driver_id, type(db_exc).__name__,
                     )
 
+            if driver is None and cached_driver is None:
+                # JSON-only fallback: restore the verified profile from the existing
+                # driver roster cache when PostgreSQL is not configured.
+                park = get_park_by_id(saved_park_id)
+                disk_all = _read_json(DRIVERS_CACHE_FILE, {})
+                disk_entry = disk_all.get(saved_park_id, {}) if isinstance(disk_all, dict) else {}
+                disk_profiles = disk_entry.get("profiles") if isinstance(disk_entry, dict) else []
+                mem_entry = DRIVERS_CACHE.get(saved_park_id) or {}
+                mem_profiles = mem_entry.get("data") if isinstance(mem_entry, dict) else []
+                candidates = mem_profiles if isinstance(mem_profiles, list) and mem_profiles else disk_profiles
+                if isinstance(candidates, list) and candidates:
+                    matched = _extract_matches_in_park(park, candidates, phone)
+                    cached_driver = next(
+                        (item for item in matched if str(item.get("id") or "") == saved_driver_id),
+                        None,
+                    )
+
             if driver is None and cached_driver is not None:
                 driver = dict(cached_driver)
                 driver["data_stale"] = True
