@@ -10,6 +10,7 @@
     period: "week",
     adjustments: null,
     adjustmentsLoading: false,
+    adjustmentsError: null,
     loading: true,
     error: null,
     refreshing: false
@@ -81,26 +82,29 @@
     render();
     try {
       state.data = await requestApi("/api/miniapp/bootstrap");
-      state.loading = false;
       state.error = null;
-      render();
     } catch (error) {
-      state.loading = false;
       state.error = error;
-      renderError(error);
+      state.data = null;
+    } finally {
+      state.loading = false;
+      state.refreshing = false;
     }
+    if (state.data) render();
+    else renderError(state.error);
   }
 
   async function loadAdjustments() {
     state.view = "adjustments";
     state.adjustmentsLoading = true;
+    state.adjustmentsError = null;
     render();
     try {
       const result = await requestApi("/api/miniapp/adjustments");
       state.adjustments = result.items || [];
     } catch (error) {
       state.adjustments = [];
-      state.error = error;
+      state.adjustmentsError = error;
     }
     state.adjustmentsLoading = false;
     render();
@@ -189,8 +193,9 @@
     const periods = stats.periods || {};
     const p = periods[state.period] || {};
     const labels = { day: "Сегодня", week: "7 дней", month: "30 дней" };
-    const kmNote = Number(p.km_missing || 0) > 0 ? "Часть заказов пока без данных о расстоянии" :
-      (Number(p.km_est || 0) > 0 ? "Часть расстояния рассчитана приблизительно" : "По данным маршрутов");
+    const kmNote = !stats.ok ? "Статистика временно недоступна. Обнови данные чуть позже" :
+      (Number(p.km_missing || 0) > 0 ? "Часть заказов пока без данных о расстоянии" :
+      (Number(p.km_est || 0) > 0 ? "Часть расстояния рассчитана приблизительно" : "По данным маршрутов"));
     const earnings = p.earned;
     return renderTopbar() + '<h1 class="view-title">Моя статистика</h1>' +
       '<div class="period-switch">' +
@@ -239,7 +244,12 @@
     for (let i = 0; i < items.length; i++) {
       list += '<div class="adjustment-card">' + escapeHtml(items[i]) + '</div>';
     }
-    if (!items.length) list = '<div class="empty-state">Корректировок за доступный период не найдено.</div>';
+    if (state.adjustmentsError) {
+      list = '<div class="empty-state">' + escapeHtml(state.adjustmentsError.message || "Не удалось загрузить корректировки.") +
+        '<button class="primary-button" data-action="adjustments">Повторить</button></div>';
+    } else if (!items.length) {
+      list = '<div class="empty-state">Корректировок за доступный период не найдено.</div>';
+    }
     return renderTopbar() + '<div class="section-head"><h1 class="view-title">Корректировки</h1><button class="section-link" data-action="back">Назад</button></div>' +
       '<div class="adjustment-list">' + list + '</div><div class="footnote">Показываем последние доступные операции, которые парк относит к корректировкам.</div>';
   }
@@ -310,7 +320,6 @@
       state.refreshing = true;
       state.view = state.view === "adjustments" ? "home" : state.view;
       await loadDashboard();
-      state.refreshing = false;
       return;
     }
     if (control.dataset.action === "adjustments") {
