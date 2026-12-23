@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - feature/courier-miniapp
+      - feature/fleet-background-sync
   pull_request:
     branches:
       - main
@@ -23,8 +24,14 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "20"
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
       - name: Compile bot
         run: python -m py_compile bot.py
+      - name: Run Fleet reliability unit tests
+        env:
+          DATA_DIR: ${{ runner.temp }}/lunapark-fleet-sync-tests
+        run: python -m unittest discover -s tests -v
       - name: Check Mini App JavaScript
         run: node --check miniapp/app.js
       - name: Check Mini App assets
@@ -35,7 +42,14 @@ jobs:
           grep -q 'handle_miniapp_bootstrap' bot.py
           grep -q 'handle_miniapp_stats' bot.py
           grep -q 'handle_miniapp_monthly_history' bot.py
+          grep -q 'fleet_courier_sync_worker' bot.py
+          grep -q 'fleet_courier_sync_state' bot.py
+          grep -q 'fleet_courier_monthly_summaries' bot.py
+          grep -q 'FOR UPDATE SKIP LOCKED' bot.py
+          grep -q 'Circuit OPEN' bot.py
           grep -q 'handle_miniapp_ask' bot.py
+          test -s migrations/001_fleet_reliability.sql
+          test -s tests/test_fleet_reliability.py
           grep -q 'Открой личный кабинет: здесь твой баланс' bot.py
           grep -q 'Открыть личный кабинет' bot.py
           ! grep -q 'Выбери раздел личного кабинета' bot.py
