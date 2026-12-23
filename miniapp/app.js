@@ -4,9 +4,11 @@
 
   const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
   const root = document.getElementById("app");
+  const requestedView = new URLSearchParams(window.location.search).get("view");
+  const initialView = requestedView === "stats" ? "stats" : "home";
   const state = {
     data: null,
-    view: "home",
+    view: initialView,
     period: "week",
     adjustments: null,
     adjustmentsLoading: false,
@@ -144,8 +146,12 @@
       state.loading = false;
       state.refreshing = false;
     }
-    if (state.data) render();
-    else renderError(state.error);
+    if (state.data) {
+      render();
+      if (state.view === "stats") await loadStats(false);
+    } else {
+      renderError(state.error);
+    }
   }
 
   async function loadStats(force) {
