@@ -272,6 +272,12 @@
     const bonus = d.bonus || {};
     const first = p.first_name || String(p.name || "друг").split(/\s+/)[1] || "друг";
     const stale = d.data_stale ? '<span class="balance-badge">Сохранённые данные</span>' : '<span class="balance-badge">Данные парка</span>';
+    const statsWarningHtml = Array.isArray(d.statsWarnings) && d.statsWarnings.length
+      ? '<div class="info-note">Не все показатели удалось обновить из Яндекс Про. Часть значений может быть сохранена с прошлого обновления.</div>'
+      : "";
+    const refreshWarningHtml = state.autoRefreshError
+      ? '<div class="info-note">Автоматическое обновление временно не удалось. Повторим попытку через 5 минут.</div>'
+      : "";
 
     let bonusHtml = "";
     if (state.statsLoaded && bonus.visible) {
@@ -313,7 +319,7 @@
       '<section class="balance-card"><div class="balance-label">Текущий баланс в парке</div>' +
       '<div class="balance-amount">' + escapeHtml(money(p.balance)) + '</div>' +
       '<div class="balance-note">По данным профиля Яндекс Про</div>' + stale + '</section>' +
-      statsPreview +
+      statsPreview + statsWarningHtml + refreshWarningHtml +
       '<section class="section"><div class="section-head"><h2>Быстрый доступ</h2></div><div class="quick-grid">' +
       '<button class="quick-card" data-action="adjustments"><span class="quick-icon">⚖️</span><span class="quick-title">Корректировки</span></button>' +
       '<button class="quick-card" data-tab="stats"><span class="quick-icon">📊</span><span class="quick-title">Статистика</span></button>' +
@@ -322,7 +328,7 @@
       '<button class="quick-card" data-tab="help"><span class="quick-icon">📚</span><span class="quick-title">Обучение</span></button>' +
       '<a class="quick-card" href="' + escapeHtml((d.links || {}).support || "#") + '" target="_blank" rel="noopener"><span class="quick-icon">💬</span><span class="quick-title">Поддержка</span></a>' +
       '<a class="quick-card" href="' + escapeHtml((d.links || {}).thermobox || "#") + '" target="_blank" rel="noopener"><span class="quick-icon">🎒</span><span class="quick-title">Термокороб</span></a>' +
-      '</div></section><div class="footnote">Данные обновляются из систем парка и могут поступать с задержкой.</div>';
+      '</div></section><div class="footnote">Данные автоматически обновляются каждые 5 минут, пока кабинет открыт.</div>';
   }
 
   function renderStats() {
