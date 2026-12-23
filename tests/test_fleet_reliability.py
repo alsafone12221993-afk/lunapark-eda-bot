@@ -64,6 +64,43 @@ class FleetReliabilityTests(unittest.TestCase):
         ):
             self.assertIn(table, schema)
 
+    def test_local_cache_merge_keeps_database_only_entries(self):
+        database = {
+            "income": {
+                "park:driver-a": {"ts": 200, "data": {"month": 200}},
+                "park:driver-b": {"ts": 100, "data": {"month": 100}},
+            }
+        }
+        local = {
+            "income": {
+                "park:driver-a": {"ts": 150, "data": {"month": 150}},
+                "park:driver-b": {"ts": 250, "data": {"month": 250}},
+                "park:driver-c": {"ts": 300, "data": {"month": 300}},
+            }
+        }
+        merged = bot._merge_fleet_cache_payloads(database, local)
+        self.assertEqual(merged["income"]["park:driver-a"]["data"]["month"], 200)
+        self.assertEqual(merged["income"]["park:driver-b"]["data"]["month"], 250)
+        self.assertEqual(merged["income"]["park:driver-c"]["data"]["month"], 300)
+
+    def test_local_cache_merge_preserves_newer_admin_orders_snapshot(self):
+        database = {"orders": {"ts": 200, "data": {"count": 20}}}
+        local = {"orders": {"ts": 150, "data": {"count": 15}}}
+        merged = bot._merge_fleet_cache_payloads(database, local)
+        self.assertEqual(merged["orders"]["data"]["count"], 20)
+
+        newer_local = {"orders": {"ts": 250, "data": {"count": 25}}}
+        merged = bot._merge_fleet_cache_payloads(database, newer_local)
+        self.assertEqual(merged["orders"]["data"]["count"], 25)
+
+    def test_cache_datetime_accepts_epoch_and_iso_values(self):
+        epoch = 1798030800
+        from_epoch = bot._fleet_datetime_from_cache(epoch)
+        from_iso = bot._fleet_datetime_from_cache("2026-12-23T12:00:00Z")
+        self.assertIsNotNone(from_epoch)
+        self.assertIsNotNone(from_iso)
+        self.assertEqual(from_epoch.tzinfo, from_iso.tzinfo)
+
 
 if __name__ == "__main__":
     unittest.main()
