@@ -9966,6 +9966,18 @@ async def _sync_one_registered_courier(job: dict[str, Any]) -> dict[str, Any]:
     if stats.get("monthly") or income.get("monthly_totals"):
         _store_monthly_courier_summaries(park, driver, stats, income)
 
+    if _POSTGRES_POOL is not None:
+        await _POSTGRES_POOL.execute(
+            """
+            UPDATE fleet_courier_sync_state
+            SET last_orders_sync_at = CASE WHEN $3 THEN NOW() ELSE last_orders_sync_at END,
+                last_transactions_sync_at = CASE WHEN $4 THEN NOW() ELSE last_transactions_sync_at END,
+                updated_at = NOW()
+            WHERE park_id=$1 AND driver_id=$2
+            """,
+            park_id, driver_id, stats_ok, income_ok,
+        )
+
     last_seen_at = _fleet_parse_iso(job.get("last_seen_at"))
     await _persist_courier_snapshot_to_postgres(
         park, driver, telegram_id=telegram_id, last_seen_at=last_seen_at
