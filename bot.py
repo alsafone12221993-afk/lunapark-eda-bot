@@ -11,6 +11,7 @@ import time
 import urllib.parse
 import uuid
 from collections import defaultdict
+from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -1083,6 +1084,95 @@ async def _finish_fleet_sync_job(job: dict[str, Any], success: bool, error: str 
     _save_fleet_response_cache()
 
 
+async def _persist_courier_orders_to_postgres(
+    park: dict[str, str],
+    driver_id: str,
+    orders: list[dict[str, Any]],
+) -> None:
+    if _POSTGRES_POOL is None or not orders:
+        return
+    park_id = str(park.get("park_id") or "")
+    rows: list[tuple[Any, ...]] = []
+    for order in orders:
+        order_id = str(order.get("id") or "").strip()
+        if not order_id:
+            raw = json.dumps(order, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+            order_id = "hash:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        distance = _extract_order_distance_km(order)
+        rows.append((
+            park_id, str(driver_id), order_id, _parse_order_dt(order),
+            str(order.get("status") or ""),
+            Decimal(str(round(_extract_order_price(order), 2))),
+            Decimal(str(round(distance, 3))) if distance > 0 else None,
+            str(order.get("eats_courier_type") or ""),
+            json.dumps(order, ensure_ascii=False, separators=(",", ":"), default=str),
+        ))
+    for offset in range(0, len(rows), 500):
+        await _POSTGRES_POOL.executemany(
+            """
+            INSERT INTO fleet_courier_orders
+                (park_id, driver_id, order_id, ended_at, status, order_amount_rub,
+                 distance_km, courier_type, payload, synced_at)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,NOW())
+            ON CONFLICT (park_id, driver_id, order_id) DO UPDATE SET
+                ended_at=EXCLUDED.ended_at,
+                status=EXCLUDED.status,
+                order_amount_rub=EXCLUDED.order_amount_rub,
+                distance_km=CASE
+                    WHEN EXCLUDED.distance_km IS NOT NULL AND EXCLUDED.distance_km > 0
+                    THEN EXCLUDED.distance_km
+                    ELSE fleet_courier_orders.distance_km
+                END,
+                courier_type=EXCLUDED.courier_type,
+                payload=EXCLUDED.payload,
+                synced_at=NOW()
+            """,
+            rows[offset:offset + 500],
+        )
+
+
+async def _persist_courier_transactions_to_postgres(
+    park: dict[str, str],
+    driver_id: str,
+    transactions: list[dict[str, Any]],
+) -> None:
+    if _POSTGRES_POOL is None or not transactions:
+        return
+    park_id = str(park.get("park_id") or "")
+    rows: list[tuple[Any, ...]] = []
+    for tx in transactions:
+        if not isinstance(tx, dict):
+            continue
+        amount = _safe_float(tx.get("amount") if tx.get("amount") is not None else tx.get("value"))
+        rows.append((
+            park_id, str(driver_id), _transaction_cache_item_key(tx),
+            _parse_tx_dt(tx),
+            Decimal(str(amount)),
+            str(tx.get("category_id") or ""),
+            str(tx.get("category_name") or ""),
+            str(tx.get("description") or tx.get("comment") or tx.get("reason") or ""),
+            json.dumps(tx, ensure_ascii=False, separators=(",", ":"), default=str),
+        ))
+    for offset in range(0, len(rows), 500):
+        await _POSTGRES_POOL.executemany(
+            """
+            INSERT INTO fleet_courier_transactions
+                (park_id, driver_id, transaction_key, event_at, amount_rub,
+                 category_id, category_name, description, payload, synced_at)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,NOW())
+            ON CONFLICT (park_id, driver_id, transaction_key) DO UPDATE SET
+                event_at=EXCLUDED.event_at,
+                amount_rub=EXCLUDED.amount_rub,
+                category_id=EXCLUDED.category_id,
+                category_name=EXCLUDED.category_name,
+                description=EXCLUDED.description,
+                payload=EXCLUDED.payload,
+                synced_at=NOW()
+            """,
+            rows[offset:offset + 500],
+        )
+
+
 async def _persist_courier_snapshot_to_postgres(
     park: dict[str, str],
     driver: dict[str, Any],
@@ -1096,52 +1186,12 @@ async def _persist_courier_snapshot_to_postgres(
     if not (park_id and driver_id):
         return
 
-    tx_key = f"{park_id}:{driver_id}"
-    tx_cache = DRIVER_TRANSACTIONS_CACHE.get(tx_key) or {}
-    transactions = tx_cache.get("items") if isinstance(tx_cache.get("items"), list) else []
-    orders: list[dict[str, Any]] = []
     prefix = f"{park_id}:{driver_id}:"
-    for cache_key, month_cache in DRIVER_MONTH_ORDERS_CACHE.items():
-        if cache_key.startswith(prefix) and isinstance(month_cache, dict):
-            raw_items = month_cache.get("items")
-            if isinstance(raw_items, list):
-                orders.extend(item for item in raw_items if isinstance(item, dict))
-
     monthly_rows = [
         item for key, item in MONTHLY_COURIER_SUMMARIES.items()
         if key.startswith(prefix) and isinstance(item, dict)
     ]
     profile_payload = json.dumps(driver, ensure_ascii=False, separators=(",", ":"), default=str)
-    order_rows: list[tuple[Any, ...]] = []
-    for order in orders:
-        order_id = str(order.get("id") or "").strip()
-        if not order_id:
-            raw = json.dumps(order, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
-            order_id = "hash:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
-        ended_at = _parse_order_dt(order)
-        order_rows.append((
-            park_id, driver_id, order_id, ended_at,
-            str(order.get("status") or ""),
-            str(round(_extract_order_price(order), 2)),
-            str(round(_extract_order_distance_km(order), 3)),
-            str(order.get("eats_courier_type") or ""),
-            json.dumps(order, ensure_ascii=False, separators=(",", ":"), default=str),
-        ))
-
-    transaction_rows: list[tuple[Any, ...]] = []
-    for tx in transactions:
-        if not isinstance(tx, dict):
-            continue
-        transaction_rows.append((
-            park_id, driver_id, _transaction_cache_item_key(tx),
-            _parse_tx_dt(tx),
-            str(_safe_float(tx.get("amount") if tx.get("amount") is not None else tx.get("value"))),
-            str(tx.get("category_id") or ""),
-            str(tx.get("category_name") or ""),
-            str(tx.get("description") or tx.get("comment") or tx.get("reason") or ""),
-            json.dumps(tx, ensure_ascii=False, separators=(",", ":"), default=str),
-        ))
-
     async with _POSTGRES_POOL.acquire() as conn:
         async with conn.transaction():
             await conn.execute(
@@ -1169,42 +1219,9 @@ async def _persist_courier_snapshot_to_postgres(
                 str(driver.get("city") or ""),
                 str(driver.get("category") or driver.get("transport_hint") or ""),
                 str(driver.get("work_status") or ""),
-                str(round(_safe_float(driver.get("balance")), 2)),
+                Decimal(str(round(_safe_float(driver.get("balance")), 2))),
                 profile_payload, last_seen_at,
             )
-            for start in range(0, len(order_rows), 500):
-                await conn.executemany(
-                    """
-                    INSERT INTO fleet_courier_orders
-                        (park_id, driver_id, order_id, ended_at, status, order_amount_rub,
-                         distance_km, courier_type, payload, synced_at)
-                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,NOW())
-                    ON CONFLICT (park_id, driver_id, order_id) DO UPDATE SET
-                        ended_at=EXCLUDED.ended_at, status=EXCLUDED.status,
-                        order_amount_rub=EXCLUDED.order_amount_rub,
-                        distance_km=CASE
-                            WHEN EXCLUDED.distance_km IS NOT NULL AND EXCLUDED.distance_km > 0
-                            THEN EXCLUDED.distance_km
-                            ELSE fleet_courier_orders.distance_km
-                        END,
-                        courier_type=EXCLUDED.courier_type, payload=EXCLUDED.payload, synced_at=NOW()
-                    """,
-                    order_rows[start:start + 500],
-                )
-            for start in range(0, len(transaction_rows), 500):
-                await conn.executemany(
-                    """
-                    INSERT INTO fleet_courier_transactions
-                        (park_id, driver_id, transaction_key, event_at, amount_rub,
-                         category_id, category_name, description, payload, synced_at)
-                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,NOW())
-                    ON CONFLICT (park_id, driver_id, transaction_key) DO UPDATE SET
-                        event_at=EXCLUDED.event_at, amount_rub=EXCLUDED.amount_rub,
-                        category_id=EXCLUDED.category_id, category_name=EXCLUDED.category_name,
-                        description=EXCLUDED.description, payload=EXCLUDED.payload, synced_at=NOW()
-                    """,
-                    transaction_rows[start:start + 500],
-                )
             for monthly in monthly_rows:
                 month_key = str(monthly.get("month") or "")
                 if not month_key:
@@ -1234,9 +1251,9 @@ async def _persist_courier_snapshot_to_postgres(
                     """,
                     park_id, driver_id, month_key,
                     int(monthly["orders"]) if monthly.get("orders") is not None else None,
-                    str(round(_safe_float(monthly.get("earned_rub")), 2)) if monthly.get("earned_rub") is not None else None,
-                    str(round(_safe_float(monthly.get("order_amount_rub")), 2)) if monthly.get("order_amount_rub") is not None else None,
-                    str(round(_safe_float(monthly.get("distance_km")), 2)) if monthly.get("distance_km") is not None else None,
+                    Decimal(str(round(_safe_float(monthly.get("earned_rub")), 2))) if monthly.get("earned_rub") is not None else None,
+                    Decimal(str(round(_safe_float(monthly.get("order_amount_rub")), 2))) if monthly.get("order_amount_rub") is not None else None,
+                    Decimal(str(round(_safe_float(monthly.get("distance_km")), 2))) if monthly.get("distance_km") is not None else None,
                     int(monthly["distance_missing_orders"]) if monthly.get("distance_missing_orders") is not None else None,
                     int(monthly["distance_estimated_orders"]) if monthly.get("distance_estimated_orders") is not None else None,
                     str(monthly.get("transport_type") or ""),
