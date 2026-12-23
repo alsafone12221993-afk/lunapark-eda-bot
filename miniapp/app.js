@@ -512,7 +512,6 @@
       state.refreshing = true;
       state.view = state.view === "adjustments" ? "home" : state.view;
       await loadDashboard();
-      if (state.data && currentView === "stats") await loadStats(true);
       return;
     }
     if (control.dataset.action === "load-stats") {
