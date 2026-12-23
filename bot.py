@@ -8023,7 +8023,7 @@ async def handle_miniapp_bootstrap(request: web.Request) -> web.Response:
             "blocked": "Заблокирован",
             "unknown": "Не указан",
         }
-        digits = re.sub(r"\\D", "", str(driver.get("phone") or latest_user_record.get("phone") or ""))
+        digits = re.sub(r"\D", "", str(driver.get("phone") or latest_user_record.get("phone") or ""))
         phone_masked = ("••• •• •• " + digits[-4:]) if len(digits) >= 4 else "Не указан"
         profile_name = str(driver.get("full_name") or "Курьер").strip()
 
@@ -8067,7 +8067,7 @@ async def handle_miniapp_bootstrap(request: web.Request) -> web.Response:
                 "courier_chat": LUNAPARK_CHAT_URL,
                 "thermobox": THERMOBOX_URL,
                 "connect": CONNECT_PROFILE_URL,
-                "support_phone_raw": re.sub(r"\\D", "", SUPPORT_PHONE_DISPLAY),
+                "support_phone_raw": re.sub(r"\D", "", SUPPORT_PHONE_DISPLAY),
             },
             "data_stale": bool(income.get("stale")),
             "warnings": warnings,
