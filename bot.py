@@ -5359,7 +5359,7 @@ async def show_courier_welcome(chat_id: int | str, driver: dict[str, Any]) -> No
             {"text": "Открыть личный кабинет", "web_app": {"url": MINI_APP_URL}}
         ]
         if is_admin_user(chat_id, chat_id):
-            cabinet_row.append({"text": "← В начало", "callback_data": "cabinet_back_start"})
+            cabinet_row.append({"text": "← К старту", "callback_data": "cabinet_back_start"})
         await tg_send_text(
             chat_id,
             "📱 Открой личный кабинет: здесь твой баланс, доход, статистика, профиль и помощь.",
