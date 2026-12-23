@@ -588,10 +588,10 @@ def _save_fleet_response_cache() -> None:
 
 
 # Независимые лимиты не дают фоновым трекам блокировать критичные запросы.
-FLEET_ORDERS_CONCURRENCY = max(1, min(6, int(os.getenv("FLEET_ORDERS_CONCURRENCY", "2"))))
-FLEET_TRANSACTIONS_CONCURRENCY = max(1, min(4, int(os.getenv("FLEET_TRANSACTIONS_CONCURRENCY", "2"))))
+FLEET_ORDERS_CONCURRENCY = max(1, min(6, int(os.getenv("FLEET_ORDERS_CONCURRENCY", "1"))))
+FLEET_TRANSACTIONS_CONCURRENCY = max(1, min(4, int(os.getenv("FLEET_TRANSACTIONS_CONCURRENCY", "1"))))
 FLEET_TRACK_CONCURRENCY = max(1, min(2, int(os.getenv("FLEET_TRACK_CONCURRENCY", "1"))))
-FLEET_MISC_CONCURRENCY = max(1, min(4, int(os.getenv("FLEET_MISC_CONCURRENCY", "2"))))
+FLEET_MISC_CONCURRENCY = max(1, min(4, int(os.getenv("FLEET_MISC_CONCURRENCY", "1"))))
 FLEET_ORDERS_SEMAPHORE = asyncio.Semaphore(FLEET_ORDERS_CONCURRENCY)
 FLEET_TRANSACTIONS_SEMAPHORE = asyncio.Semaphore(FLEET_TRANSACTIONS_CONCURRENCY)
 FLEET_TRACK_SEMAPHORE = asyncio.Semaphore(FLEET_TRACK_CONCURRENCY)
@@ -617,8 +617,11 @@ FLEET_CIRCUIT_LAST_ALERT: dict[str, float] = {}
 # резервной копией и механизмом миграции существующих данных.
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 _POSTGRES_POOL: asyncpg.Pool | None = None
+_POSTGRES_INIT_LOCK = asyncio.Lock()
 _POSTGRES_CACHE_KEY = "fleet_response_cache_v1"
 _POSTGRES_CACHE_WORKER_INTERVAL_SEC = 15
+POSTGRES_HEALTHCHECK_INTERVAL_SEC = max(15, int(os.getenv("POSTGRES_HEALTHCHECK_INTERVAL_SEC", "30")))
+POSTGRES_RECONNECT_INTERVAL_SEC = max(15, int(os.getenv("POSTGRES_RECONNECT_INTERVAL_SEC", "60")))
 
 FLEET_RELIABILITY_DDL = (
     """
@@ -859,8 +862,174 @@ async def _migrate_legacy_fleet_cache_to_postgres() -> None:
             )
 
 
-async def _init_postgres_cache() -> bool:
+def _fleet_cache_entry_timestamp(item: Any) -> float:
+    if not isinstance(item, dict):
+        return 0.0
+    timestamps: list[float] = []
+    for field in (
+        "ts", "updated_at", "last_sync_at", "last_orders_sync_at",
+        "last_transactions_sync_at", "last_full_sync", "next_sync_at",
+    ):
+        value = item.get(field)
+        if isinstance(value, (int, float)):
+            timestamps.append(float(value))
+        elif value:
+            parsed = _fleet_parse_iso(value)
+            if parsed:
+                timestamps.append(parsed.timestamp())
+    return max(timestamps, default=0.0)
+
+
+def _merge_fleet_cache_payloads(database_payload: Any, local_payload: Any) -> dict[str, Any]:
+    """Merge the local fallback snapshot into the database snapshot without discarding newer data."""
+    merged = dict(database_payload) if isinstance(database_payload, dict) else {}
+    if not isinstance(local_payload, dict):
+        return merged
+
+    for cache_name, local_value in local_payload.items():
+        database_value = merged.get(cache_name)
+        if not isinstance(local_value, dict):
+            if cache_name not in merged:
+                merged[cache_name] = local_value
+            continue
+
+        if cache_name == "orders" and "data" in local_value:
+            if (
+                not isinstance(database_value, dict)
+                or _fleet_cache_entry_timestamp(local_value) >= _fleet_cache_entry_timestamp(database_value)
+            ):
+                merged[cache_name] = local_value
+            continue
+
+        if isinstance(database_value, dict):
+            combined = dict(database_value)
+            for key, local_item in local_value.items():
+                database_item = combined.get(key)
+                if (
+                    key not in combined
+                    or _fleet_cache_entry_timestamp(local_item) >= _fleet_cache_entry_timestamp(database_item)
+                ):
+                    combined[key] = local_item
+            merged[cache_name] = combined
+        else:
+            merged[cache_name] = local_value
+
+    return merged
+
+
+def _fleet_datetime_from_cache(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, (int, float)):
+        if value <= 0:
+            return None
+        try:
+            return datetime.fromtimestamp(float(value), tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    return _fleet_parse_iso(value)
+
+
+async def _sync_local_fleet_cache_to_postgres() -> None:
+    """Replays cache entries collected during a PostgreSQL outage into normalized tables."""
+    if _POSTGRES_POOL is None:
+        return
+
+    for cache_key, item in list(DRIVER_TRANSACTIONS_CACHE.items()):
+        if not isinstance(item, dict) or not isinstance(item.get("items"), list):
+            continue
+        parts = str(cache_key).split(":", 1)
+        if len(parts) != 2:
+            continue
+        try:
+            park = get_park_by_id(parts[0])
+            await _persist_courier_transactions_to_postgres(park, parts[1], item["items"])
+        except Exception as exc:
+            logger.warning(
+                "PostgreSQL recovery: transactions merge failed driver=%s error=%s",
+                parts[1][:10], type(exc).__name__,
+            )
+
+    for cache_key, item in list(DRIVER_MONTH_ORDERS_CACHE.items()):
+        if not isinstance(item, dict) or not isinstance(item.get("items"), list):
+            continue
+        parts = str(cache_key).split(":", 2)
+        if len(parts) != 3:
+            continue
+        try:
+            park = get_park_by_id(parts[0])
+            await _persist_courier_orders_to_postgres(park, parts[1], item["items"])
+        except Exception as exc:
+            logger.warning(
+                "PostgreSQL recovery: orders merge failed driver=%s month=%s error=%s",
+                parts[1][:10], parts[2], type(exc).__name__,
+            )
+
+    drivers_with_months: set[tuple[str, str]] = set()
+    for cache_key in MONTHLY_COURIER_SUMMARIES:
+        parts = str(cache_key).split(":", 2)
+        if len(parts) == 3:
+            drivers_with_months.add((parts[0], parts[1]))
+    for park_id, driver_id in drivers_with_months:
+        try:
+            await _persist_monthly_summaries_to_postgres(park_id, driver_id)
+        except Exception as exc:
+            logger.warning(
+                "PostgreSQL recovery: monthly summaries merge failed driver=%s error=%s",
+                driver_id[:10], type(exc).__name__,
+            )
+
+    if FLEET_SYNC_STATE_CACHE:
+        async with _POSTGRES_POOL.acquire() as conn:
+            for cache_key, state in list(FLEET_SYNC_STATE_CACHE.items()):
+                if not isinstance(state, dict):
+                    continue
+                parts = str(cache_key).split(":", 1)
+                if len(parts) != 2:
+                    continue
+                park_id, driver_id = parts
+                next_sync_at = _fleet_datetime_from_cache(state.get("next_sync_at")) or datetime.now(timezone.utc)
+                last_seen_at = _fleet_datetime_from_cache(state.get("last_seen_at"))
+                last_sync_at = _fleet_datetime_from_cache(state.get("last_sync_at"))
+                await conn.execute(
+                    """
+                    INSERT INTO fleet_courier_sync_state
+                        (park_id, driver_id, telegram_id, phone, work_status, last_seen_at,
+                         next_sync_at, last_sync_at, fail_count, last_error, updated_at)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NOW())
+                    ON CONFLICT (park_id, driver_id) DO UPDATE SET
+                        telegram_id=COALESCE(NULLIF(EXCLUDED.telegram_id,''), fleet_courier_sync_state.telegram_id),
+                        phone=COALESCE(NULLIF(EXCLUDED.phone,''), fleet_courier_sync_state.phone),
+                        work_status=COALESCE(NULLIF(EXCLUDED.work_status,''), fleet_courier_sync_state.work_status),
+                        last_seen_at=COALESCE(EXCLUDED.last_seen_at, fleet_courier_sync_state.last_seen_at),
+                        next_sync_at=EXCLUDED.next_sync_at,
+                        last_sync_at=COALESCE(EXCLUDED.last_sync_at, fleet_courier_sync_state.last_sync_at),
+                        fail_count=EXCLUDED.fail_count,
+                        last_error=EXCLUDED.last_error,
+                        updated_at=NOW()
+                    """,
+                    park_id, driver_id,
+                    str(state.get("telegram_id") or ""),
+                    str(state.get("phone") or ""),
+                    str(state.get("work_status") or ""),
+                    last_seen_at, next_sync_at, last_sync_at,
+                    int(state.get("fail_count") or 0),
+                    str(state.get("last_error") or "")[:300],
+                )
+
+    await _persist_fleet_cache_to_postgres()
+    logger.info(
+        "PostgreSQL recovery: локальные данные объединены с БД (transactions=%s month_order_caches=%s monthly_summaries=%s sync_states=%s)",
+        len(DRIVER_TRANSACTIONS_CACHE), len(DRIVER_MONTH_ORDERS_CACHE),
+        len(MONTHLY_COURIER_SUMMARIES), len(FLEET_SYNC_STATE_CACHE),
+    )
+
+
+async def _init_postgres_cache_impl() -> bool:
     global _POSTGRES_POOL
+    if _POSTGRES_POOL is not None:
+        return True
+    local_snapshot = _read_json(FLEET_CACHE_FILE, {})
     if not DATABASE_URL:
         logger.warning("DATABASE_URL не задан: PostgreSQL отключён, используется локальный JSON-кэш")
         _load_fleet_response_cache()
@@ -875,7 +1044,7 @@ async def _init_postgres_cache() -> bool:
         _load_fleet_response_cache()
         return False
 
-    stage = "postgres_handshake"
+    stage = "postgres_create_pool"
     try:
         logger.info("PostgreSQL: TCP доступен, проверяем SSL и авторизацию")
         _POSTGRES_POOL = await asyncpg.create_pool(
@@ -885,6 +1054,7 @@ async def _init_postgres_cache() -> bool:
             command_timeout=15,
             timeout=15,
         )
+        stage = "postgres_schema"
         async with _POSTGRES_POOL.acquire() as conn:
             await conn.execute(
                 """CREATE TABLE IF NOT EXISTS bot_state (
@@ -899,11 +1069,17 @@ async def _init_postgres_cache() -> bool:
                 "SELECT payload::text FROM bot_state WHERE state_key = $1",
                 _POSTGRES_CACHE_KEY,
             )
+        stage = "postgres_restore_cache"
         if stored:
-            parsed = json.loads(stored)
-            if isinstance(parsed, dict):
-                _write_json(FLEET_CACHE_FILE, parsed)
-                logger.info("PostgreSQL: восстановлен Fleet cache из базы")
+            database_snapshot = json.loads(stored)
+            merged_snapshot = _merge_fleet_cache_payloads(database_snapshot, local_snapshot)
+            _write_json(FLEET_CACHE_FILE, merged_snapshot)
+            logger.info(
+                "PostgreSQL: восстановлен Fleet cache из базы; локальный резерв объединён "
+                "(database_keys=%s local_keys=%s)",
+                len(database_snapshot) if isinstance(database_snapshot, dict) else 0,
+                len(local_snapshot) if isinstance(local_snapshot, dict) else 0,
+            )
         else:
             logger.info("PostgreSQL: сохранённая копия Fleet cache не найдена; выполняется первичная миграция JSON")
             await _persist_fleet_cache_to_postgres()
@@ -922,7 +1098,10 @@ async def _init_postgres_cache() -> bool:
         ADMIN_ORDERS_CACHE["ts"] = 0.0
         ADMIN_ORDERS_CACHE["data"] = None
         _load_fleet_response_cache()
+        stage = "postgres_legacy_migration"
         await _migrate_legacy_fleet_cache_to_postgres()
+        stage = "postgres_local_recovery_merge"
+        await _sync_local_fleet_cache_to_postgres()
         return True
     except Exception as exc:
         logger.error(
@@ -935,6 +1114,11 @@ async def _init_postgres_cache() -> bool:
             _POSTGRES_POOL = None
         _load_fleet_response_cache()
         return False
+
+
+async def _init_postgres_cache() -> bool:
+    async with _POSTGRES_INIT_LOCK:
+        return await _init_postgres_cache_impl()
 
 
 async def _persist_fleet_cache_to_postgres() -> bool:
@@ -1611,6 +1795,64 @@ async def postgres_cache_worker() -> None:
             logger.exception("PostgreSQL cache worker error")
 
 
+async def postgres_connection_worker() -> None:
+    """Проверяет соединение с PostgreSQL и автоматически восстанавливает его после обрыва."""
+    global _POSTGRES_POOL
+    if not DATABASE_URL:
+        logger.info("PostgreSQL reconnect worker: DATABASE_URL отсутствует, повторное подключение отключено")
+        return
+
+    while True:
+        try:
+            await asyncio.sleep(POSTGRES_HEALTHCHECK_INTERVAL_SEC)
+            pool = _POSTGRES_POOL
+            if pool is not None:
+                try:
+                    async with pool.acquire(timeout=5) as conn:
+                        await asyncio.wait_for(conn.fetchval("SELECT 1"), timeout=5)
+                    continue
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "PostgreSQL health check failed; переключаемся на локальный резерв: %s",
+                        type(exc).__name__,
+                    )
+                    if _POSTGRES_POOL is pool:
+                        _POSTGRES_POOL = None
+                    _save_fleet_response_cache()
+                    try:
+                        await asyncio.wait_for(pool.close(), timeout=5)
+                    except Exception:
+                        try:
+                            pool.terminate()
+                        except Exception:
+                            pass
+
+            if _POSTGRES_POOL is None:
+                try:
+                    logger.warning(
+                        "PostgreSQL reconnect: следующая попытка подключения через проверку (интервал=%ss)",
+                        POSTGRES_RECONNECT_INTERVAL_SEC,
+                    )
+                    recovered = await _init_postgres_cache()
+                    if recovered:
+                        await _refresh_fleet_courier_roster(force=True)
+                        logger.info("PostgreSQL reconnect: соединение восстановлено, локальные данные объединены с БД")
+                    else:
+                        await asyncio.sleep(max(0, POSTGRES_RECONNECT_INTERVAL_SEC - POSTGRES_HEALTHCHECK_INTERVAL_SEC))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.exception("PostgreSQL reconnect worker error: %s", type(exc).__name__)
+                    await asyncio.sleep(POSTGRES_RECONNECT_INTERVAL_SEC)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("PostgreSQL connection monitor loop error")
+            await asyncio.sleep(POSTGRES_HEALTHCHECK_INTERVAL_SEC)
+
+
 async def _close_postgres_cache() -> None:
     global _POSTGRES_POOL
     if _POSTGRES_POOL is not None:
@@ -1643,6 +1885,17 @@ async def _get_fleet_http_session(fallback: aiohttp.ClientSession | None = None)
                 headers={"Connection": "keep-alive"},
             )
     return _FLEET_HTTP_SESSION
+
+
+async def _reset_fleet_http_session(expected_session: aiohttp.ClientSession) -> None:
+    """Drops a broken keep-alive pool so the next retry resolves DNS and opens a fresh connection."""
+    global _FLEET_HTTP_SESSION
+    async with _FLEET_HTTP_SESSION_LOCK:
+        if _FLEET_HTTP_SESSION is not expected_session:
+            return
+        _FLEET_HTTP_SESSION = None
+        if not expected_session.closed:
+            await expected_session.close()
 
 
 async def _close_fleet_http_session() -> None:
@@ -4297,12 +4550,18 @@ async def _post_fleet_with_retry(
                     active_now = metric["active"]
                     peak_now = metric["peak"]
                 try:
+                    total_timeout = max(8, float(request_timeout_sec))
                     async with http_session.post(
                         url,
                         params=request_params,
                         headers=_yandex_headers(park),
                         json=request_payload,
-                        timeout=aiohttp.ClientTimeout(total=request_timeout_sec),
+                        timeout=aiohttp.ClientTimeout(
+                            total=total_timeout,
+                            connect=min(10.0, total_timeout),
+                            sock_connect=min(8.0, total_timeout),
+                            sock_read=max(5.0, total_timeout - min(5.0, total_timeout / 3)),
+                        ),
                     ) as resp:
                         response_text = await resp.text()
                         request_elapsed_ms = int((time.monotonic() - request_started) * 1000)
@@ -4381,13 +4640,20 @@ async def _post_fleet_with_retry(
         except (asyncio.TimeoutError, aiohttp.ClientError) as exc:
             retryable = True
             retry_after = retry_delay
-            last_err = f"{type(exc).__name__}: {exc!r}"
+            elapsed_ms = int((time.monotonic() - request_started) * 1000) if "request_started" in locals() else 0
+            last_err = f"{type(exc).__name__}: {str(exc)[:160]}"
             async with FLEET_METRICS_LOCK:
                 FLEET_REQUEST_METRICS[group]["timeouts"] += 1
             logger.warning(
-                "Fleet API transport failure: group=%s endpoint=%s attempt=%s/%s exception_type=%s",
-                group, path, attempt + 1, max_attempts, type(exc).__name__,
+                "Fleet API transport failure: group=%s endpoint=%s attempt=%s/%s exception_type=%s elapsed_ms=%s detail=%r",
+                group, path, attempt + 1, max_attempts, type(exc).__name__, elapsed_ms, str(exc)[:160],
             )
+            if isinstance(exc, (aiohttp.ClientConnectorError, aiohttp.ServerDisconnectedError, aiohttp.ClientOSError)):
+                try:
+                    await _reset_fleet_http_session(http_session)
+                    http_session = await _get_fleet_http_session()
+                except Exception:
+                    logger.debug("Fleet HTTP session reset failed", exc_info=True)
 
         if retryable:
             if attempt + 1 >= max_attempts:
@@ -10162,8 +10428,9 @@ async def fleet_courier_sync_worker(worker_number: int) -> None:
             driver_id = str(job.get("driver_id") or "")
             try:
                 result = await _sync_one_registered_courier(job)
-                await _finish_fleet_sync_job(job, True)
-                if result["income_ok"] and result["orders_ok"]:
+                fully_synced = bool(result["income_ok"] and result["orders_ok"])
+                if fully_synced:
+                    await _finish_fleet_sync_job(job, True)
                     logger.info(
                         "Fleet background sync OK: worker=%s driver=%s income=%s orders=%s transactions=%s cached_orders=%s",
                         worker_number, result["driver_id"], result["income_ok"],
@@ -10175,23 +10442,11 @@ async def fleet_courier_sync_worker(worker_number: int) -> None:
                         + ("" if result["income_ok"] else "transactions_unavailable ")
                         + ("" if result["orders_ok"] else "orders_unavailable")
                     ).strip()
-                    if _POSTGRES_POOL is not None:
-                        await _POSTGRES_POOL.execute(
-                            """
-                            UPDATE fleet_courier_sync_state
-                            SET last_error=$3, updated_at=NOW()
-                            WHERE park_id=$1 AND driver_id=$2
-                            """,
-                            park_id, driver_id, partial_error,
-                        )
-                    else:
-                        cache_key = str(job.get("_cache_key") or f"{park_id}:{driver_id}")
-                        state = FLEET_SYNC_STATE_CACHE.setdefault(cache_key, dict(job))
-                        state["last_error"] = partial_error
-                        FLEET_SYNC_STATE_CACHE[cache_key] = state
-                        _save_fleet_response_cache()
+                    # Keep the successful partial snapshot, but do not reset the failure
+                    # counter or mark this as a fully successful courier sync.
+                    await _finish_fleet_sync_job(job, False, partial_error)
                     logger.warning(
-                        "Fleet background sync partial: worker=%s driver=%s income=%s orders=%s",
+                        "Fleet background sync partial: worker=%s driver=%s income=%s orders=%s; retry scheduled with backoff",
                         worker_number, driver_id, result["income_ok"], result["orders_ok"],
                     )
             except asyncio.CancelledError:
@@ -10291,8 +10546,9 @@ async def build_fleet_sync_status_text() -> str:
 
 async def on_startup(app: web.Application) -> None:
     postgres_ready = await _init_postgres_cache()
-    if postgres_ready:
-        app["postgres_cache_worker"] = asyncio.create_task(postgres_cache_worker())
+    app["postgres_cache_worker"] = asyncio.create_task(postgres_cache_worker())
+    if DATABASE_URL:
+        app["postgres_connection_worker"] = asyncio.create_task(postgres_connection_worker())
     await _get_fleet_http_session()
     logger.info("Fleet API: общий HTTP-клиент создан (keep-alive, pool limit=20, per-host=8)")
     app["delayed_worker"] = asyncio.create_task(delayed_notifications_worker())
@@ -10373,7 +10629,7 @@ async def on_cleanup(app: web.Application) -> None:
     cleanup_keys = (
         "polling_task", "delayed_worker", "ephemeral_worker", "demand_worker",
         "fleet_metrics_worker", "wazzup_webhook_task", "postgres_cache_worker",
-        *worker_keys,
+        "postgres_connection_worker", *worker_keys,
     )
     for task_key in cleanup_keys:
         task = app.get(task_key)
