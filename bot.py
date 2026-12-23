@@ -1433,7 +1433,7 @@ async def _hydrate_courier_cache_from_postgres(
             last_full_sync = sync_stamp.timestamp() if sync_stamp else now_ts
             DRIVER_TRANSACTIONS_CACHE[cache_key] = {
                 "month": datetime.now(MSK_TZ).strftime("%Y-%m"),
-                "updated_at": now_ts - TRANSACTION_CACHE_TTL_SEC - 1,
+                "updated_at": now_ts,
                 "stale": False,
                 "last_full_sync": last_full_sync,
                 "items": transactions,
@@ -1492,7 +1492,7 @@ async def _hydrate_courier_cache_from_postgres(
             )
             DRIVER_MONTH_ORDERS_CACHE[month_cache_key] = {
                 "month": month_key,
-                "updated_at": now_ts - MONTH_ORDER_CACHE_TTL_SEC - 1,
+                "updated_at": now_ts,
                 "last_full_sync": last_full_sync,
                 "stale": False,
                 "items": orders,
@@ -9995,7 +9995,7 @@ async def _sync_one_registered_courier(job: dict[str, Any]) -> dict[str, Any]:
     await _hydrate_courier_cache_from_postgres(park, driver_id)
 
     income_task = asyncio.create_task(
-        _get_driver_income(session, park, driver_id, force_refresh=False)
+        _get_driver_income(session, park, driver_id, force_refresh=True)
     )
     stats_task = asyncio.create_task(
         _get_driver_orders_stats(
@@ -10003,7 +10003,7 @@ async def _sync_one_registered_courier(job: dict[str, Any]) -> dict[str, Any]:
             park,
             driver_id,
             goal_start_dt=get_goal_start_dt(telegram_id) if telegram_id else datetime.now(timezone.utc) - timedelta(days=GOAL_DAYS),
-            force_refresh=False,
+            force_refresh=True,
         )
     )
     done, pending = await asyncio.wait({income_task, stats_task}, timeout=85)
