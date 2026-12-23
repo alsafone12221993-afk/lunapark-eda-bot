@@ -814,6 +814,7 @@ async def _init_postgres_cache() -> bool:
             PARK_ORDERS_CACHE,
             DRIVER_MONTH_ORDERS_CACHE,
             MONTHLY_COURIER_SUMMARIES,
+            FLEET_SYNC_STATE_CACHE,
         ):
             cache.clear()
         ADMIN_ORDERS_CACHE["ts"] = 0.0
@@ -1177,7 +1178,12 @@ async def _persist_courier_snapshot_to_postgres(
                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,NOW())
                     ON CONFLICT (park_id, driver_id, order_id) DO UPDATE SET
                         ended_at=EXCLUDED.ended_at, status=EXCLUDED.status,
-                        order_amount_rub=EXCLUDED.order_amount_rub, distance_km=EXCLUDED.distance_km,
+                        order_amount_rub=EXCLUDED.order_amount_rub,
+                        distance_km=CASE
+                            WHEN EXCLUDED.distance_km IS NOT NULL AND EXCLUDED.distance_km > 0
+                            THEN EXCLUDED.distance_km
+                            ELSE fleet_courier_orders.distance_km
+                        END,
                         courier_type=EXCLUDED.courier_type, payload=EXCLUDED.payload, synced_at=NOW()
                     """,
                     order_rows[start:start + 500],
@@ -1237,6 +1243,34 @@ async def _persist_courier_snapshot_to_postgres(
                     bool(monthly.get("orders_stale")),
                     bool(monthly.get("income_stale")),
                 )
+
+
+async def _merge_order_distances_from_postgres(
+    park: dict[str, str],
+    driver_id: str,
+    orders: list[dict[str, Any]],
+    known_distances: dict[str, Any],
+) -> None:
+    if _POSTGRES_POOL is None:
+        return
+    order_ids = [str(order.get("id") or "").strip() for order in orders if order.get("id")]
+    if not order_ids:
+        return
+    rows = await _POSTGRES_POOL.fetch(
+        """
+        SELECT order_id, distance_km, synced_at
+        FROM fleet_courier_orders
+        WHERE park_id=$1 AND driver_id=$2
+          AND order_id = ANY($3::text[])
+          AND distance_km > 0
+        """,
+        str(park["park_id"]), str(driver_id), order_ids,
+    )
+    for row in rows:
+        known_distances[f"{park['park_id']}:{row['order_id']}"] = {
+            "km": float(row["distance_km"]),
+            "ts": row["synced_at"].timestamp() if row["synced_at"] else time.time(),
+        }
 
 
 async def _hydrate_courier_cache_from_postgres(
@@ -3824,6 +3858,15 @@ def _schedule_order_track_refresh(park: dict[str, str], order_id: str) -> None:
                 known = _load_order_distances()
                 known[cache_key] = {"km": round(km, 3), "ts": time.time()}
                 _write_json(ORDER_DISTANCES_FILE, known)
+            if _POSTGRES_POOL is not None:
+                await _POSTGRES_POOL.execute(
+                    """
+                    UPDATE fleet_courier_orders
+                    SET distance_km=$3, synced_at=NOW()
+                    WHERE park_id=$1 AND order_id=$2
+                    """,
+                    str(park["park_id"]), str(order_id), str(round(km, 3)),
+                )
             logger.info("orders/track: фоновое расстояние сохранено order=%s km=%.3f", order_id, km)
         except Exception as exc:
             logger.warning("orders/track: фоновая загрузка не удалась order=%s: %s", order_id, exc)
@@ -4616,6 +4659,7 @@ async def _get_driver_orders_stats(
         }
         completed_goal = 0
         known_dist = _load_order_distances()
+        await _merge_order_distances_from_postgres(park, driver_id, orders, known_dist)
         pending: list[tuple[datetime, str, list[str], dict[str, Any], str]] = []
         logged_keys = False
 
