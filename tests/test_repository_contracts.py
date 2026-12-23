@@ -35,7 +35,7 @@ class RepositoryContracts(unittest.TestCase):
         self.assertIn("fleet_courier_sync_worker", self.bot)
         self.assertIn("fleet_courier_sync_state", self.bot)
         self.assertIn("fleet_courier_monthly_summaries", self.bot)
-        self.assertIn("LIMIT 1\\n                    FOR UPDATE SKIP LOCKED", self.bot)
+        self.assertIn("LIMIT 1\n                    FOR UPDATE SKIP LOCKED", self.bot)
         self.assertIn("circuit OPEN", self.bot)
         self.assertIn('"http_429"', self.bot)
         self.assertIn('"🔄 Синхронизация Fleet"', self.bot)
