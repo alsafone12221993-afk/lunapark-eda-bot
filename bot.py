@@ -8081,7 +8081,7 @@ async def handle_miniapp_bootstrap(request: web.Request) -> web.Response:
                 "thermobox": THERMOBOX_URL,
                 "connect": CONNECT_PROFILE_URL,
                 "study": LUNAPARK_STUDY_URL,
-                "support_phone_raw": re.sub(r"\\D", "", SUPPORT_PHONE_DISPLAY),
+                "support_phone_raw": re.sub(r"\D", "", SUPPORT_PHONE_DISPLAY),
             },
             "data_stale": False,
             "warnings": [],
