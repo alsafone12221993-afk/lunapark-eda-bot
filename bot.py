@@ -4023,14 +4023,16 @@ def _store_monthly_courier_summaries(
     monthly_income = income.get("monthly_totals") if isinstance(income.get("monthly_totals"), dict) else {}
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    for month_key, order_data in monthly_orders.items():
+    month_keys = sorted(set(monthly_orders) | set(monthly_income))
+    for month_key in month_keys:
+        order_data = monthly_orders.get(month_key)
         if not isinstance(order_data, dict):
-            continue
+            order_data = {}
         cache_key = f"{park_id}:{driver_id}:{month_key}"
         previous = MONTHLY_COURIER_SUMMARIES.get(cache_key, {})
         record = dict(previous) if isinstance(previous, dict) else {}
 
-        if stats.get("ok") and order_data.get("collected", True):
+        if stats.get("ok") and order_data and order_data.get("collected", True):
             record.update({
                 "orders": int(order_data.get("orders") or 0),
                 "order_amount_rub": round(_safe_float(order_data.get("order_amount")), 2),
@@ -4059,7 +4061,7 @@ def _store_monthly_courier_summaries(
         })
         MONTHLY_COURIER_SUMMARIES[cache_key] = record
 
-    if monthly_orders:
+    if month_keys:
         _save_fleet_response_cache()
         logger.info(
             "Monthly courier summaries saved: driver=%s months=%s",
@@ -8600,7 +8602,7 @@ async def handle_miniapp_stats(request: web.Request) -> web.Response:
             elif stats.get("stale"):
                 warnings.append("stats_stale")
 
-        if stats.get("ok") and stats.get("monthly"):
+        if stats.get("monthly") or income.get("monthly_totals"):
             _store_monthly_courier_summaries(park, driver, stats, income)
 
         raw_periods = stats.get("periods") if isinstance(stats.get("periods"), dict) else {}
