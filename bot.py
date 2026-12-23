@@ -3892,6 +3892,9 @@ async def _get_driver_orders_stats(
                 monthly_item["orders"] += 1
                 monthly_item["order_amount"] += price
                 monthly_item["km"] += dist_km
+                order_transport = str(order.get("eats_courier_type") or "").strip()
+                if order_transport:
+                    monthly_item.setdefault("_transport_types", set()).add(order_transport)
                 if dist_km <= 0:
                     monthly_item["km_missing"] += 1
 
@@ -3939,6 +3942,9 @@ async def _get_driver_orders_stats(
         for month_item in monthly_agg.values():
             month_item["order_amount"] = round(month_item["order_amount"], 2)
             month_item["km"] = round(month_item["km"], 1)
+            transport_types = sorted(month_item.pop("_transport_types", set()))
+            if transport_types:
+                month_item["transport_type"] = ", ".join(transport_types)
 
         previous_cache_key = f"{park['park_id']}:{driver_id}:{previous_month_key}"
         current_cache_key = f"{park['park_id']}:{driver_id}:{current_month_key}"
@@ -3980,7 +3986,13 @@ async def _get_driver_orders_stats(
 
 def _courier_distance_verb(transport_type: str) -> str:
     low = str(transport_type or "").strip().lower()
-    if any(token in low for token in ("пеш", "пешеход", "foot", "walk", "pedestrian")):
+    walk = any(token in low for token in ("пеш", "пешеход", "foot", "walk", "pedestrian"))
+    ride = any(token in low for token in (
+        "вел", "bicycle", "bike", "мото", "moto", "scoot", "авто", "car", "маш", "груз", "cargo"
+    ))
+    if walk and ride:
+        return "прошёл и проехал"
+    if walk:
         return "прошёл"
     return "проехал"
 
@@ -3997,7 +4009,7 @@ def _store_monthly_courier_summaries(
     if not park_id or not driver_id:
         return
 
-    transport_type = str(
+    profile_transport_type = str(
         driver.get("category") or driver.get("transport_hint") or "Курьер"
     ).strip()
     monthly_orders = stats.get("monthly") if isinstance(stats.get("monthly"), dict) else {}
@@ -4029,12 +4041,13 @@ def _store_monthly_courier_summaries(
                 "income_collected": True,
             })
 
+        month_transport_type = str(order_data.get("transport_type") or profile_transport_type).strip()
         record.update({
             "month": str(month_key),
             "park_id": park_id,
             "driver_id": driver_id,
-            "transport_type": transport_type,
-            "distance_verb": _courier_distance_verb(transport_type),
+            "transport_type": month_transport_type,
+            "distance_verb": _courier_distance_verb(month_transport_type),
             "updated_at": now_iso,
         })
         MONTHLY_COURIER_SUMMARIES[cache_key] = record
@@ -8577,6 +8590,8 @@ async def handle_miniapp_stats(request: web.Request) -> web.Response:
             stats = stats_result if isinstance(stats_result, dict) else {}
             if not stats.get("ok"):
                 warnings.append("stats_unavailable")
+            elif stats.get("stale"):
+                warnings.append("stats_stale")
 
         if stats.get("ok") and stats.get("monthly"):
             _store_monthly_courier_summaries(park, driver, stats, income)
