@@ -3692,8 +3692,13 @@ async def _get_cached_driver_month_orders(
         )
         is_closed_month = month_end_local.astimezone(timezone.utc) <= now_utc
         cache_age = now_ts - float((cached or {}).get("updated_at") or 0)
+        last_full_sync = float((cached or {}).get("last_full_sync") or 0)
+        month_end_ts = month_end_utc.timestamp()
+        closed_month_final_sync_due = bool(
+            is_closed_month and cached is not None and last_full_sync < month_end_ts
+        )
 
-        if cached is not None and is_closed_month:
+        if cached is not None and is_closed_month and not closed_month_final_sync_due:
             if not cached.get("stale") or cache_age < MONTH_ORDER_CACHE_TTL_SEC:
                 return cached_items
         if (
@@ -3704,7 +3709,6 @@ async def _get_cached_driver_month_orders(
         ):
             return cached_items
 
-        last_full_sync = float((cached or {}).get("last_full_sync") or 0)
         full_sync_due = (
             is_closed_month
             or not isinstance(cached, dict)
