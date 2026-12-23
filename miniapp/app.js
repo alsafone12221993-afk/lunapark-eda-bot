@@ -11,10 +11,44 @@
     adjustments: null,
     adjustmentsLoading: false,
     adjustmentsError: null,
+    aiMessages: [],
+    aiLoading: false,
+    guideId: null,
     loading: true,
     error: null,
     refreshing: false
   };
+
+  const GUIDE_TOPICS = [
+    {
+      id: "start", icon: "🚀", title: "Начало работы",
+      body: "1. Войди в Яндекс Про по номеру телефона, на который подключён профиль.\n\n2. Выбери сервис «Еда» и парк «ЛунапаркЕда».\n\n3. Пройди фотоконтроль.\n\n4. Получи термокороб и пройди обучение.\n\n5. Выбери удобный слот для работы.\n\n6. В профиле Яндекс Про открой «Тип передвижения» и укажи свой способ доставки.\n\nМедкнижка на старте не обязательна, но её нужно оформить позже."
+    },
+    {
+      id: "pro", icon: "📱", title: "Яндекс Про",
+      body: "Яндекс Про — приложение для выхода на линию и выполнения заказов. В нём выбирай сервис «Еда» и парк «ЛунапаркЕда», проходи фотоконтроль, смотри доступные слоты и следи за заказами.\n\nПроверь, что в профиле выбран правильный «Тип передвижения». Если названия пунктов в приложении отличаются, ориентируйся на актуальные подсказки Яндекс Про."
+    },
+    {
+      id: "orders", icon: "🛍️", title: "Выполнение заказов",
+      body: "1. Выйди на линию в Яндекс Про в доступный слот.\n\n2. Когда поступит предложение, внимательно проверь информацию о заказе в приложении.\n\n3. Следуй маршруту и инструкциям Яндекс Про.\n\n4. После передачи заказа клиенту заверши заказ в приложении.\n\nЕсли ресторан задерживает заказ, клиент недоступен или возникла проблема с доставкой — используй доступную в Яндекс Про помощь по текущему заказу. Не отмечай заказ выполненным, пока доставка фактически не завершена."
+    },
+    {
+      id: "income", icon: "💰", title: "Доходы и выплаты",
+      body: "Яндекс Про — используй приложение, чтобы работать с заказами и смотреть доступную там информацию о заработке.\n\nДоход в парке — открой раздел в личном кабинете, чтобы посмотреть данные парка.\n\nВывод денег в Лунапарке выполняется через JumpTaxi, а не через Яндекс Про. Точные сроки, комиссии и доступная сумма зависят от действующих условий парка и JumpTaxi.\n\nЕсли не получается оформить вывод или деньги не поступили, напиши менеджеру."
+    },
+    {
+      id: "slots", icon: "🗓️", title: "Слоты и расписание",
+      body: "Доступные слоты выбираются в Яндекс Про после входа в профиль и прохождения необходимых стартовых шагов. Выбирай подходящее время и проверяй условия слота в самом приложении.\n\nЕсли слоты не отображаются, проверь выбранный парк, город и статус фотоконтроля."
+    },
+    {
+      id: "photo", icon: "📸", title: "Фотоконтроль",
+      body: "Фотоконтроль — обязательный стартовый этап перед работой. Открой Яндекс Про и следуй подсказкам на экране: сделай фотографии в соответствии с требованиями приложения.\n\nЕсли проверка не проходит, внимательно прочитай причину отказа и повтори фото по инструкции. Если причина непонятна — обратись в поддержку."
+    },
+    {
+      id: "box", icon: "🎒", title: "Термокороб",
+      body: "Для доставки понадобится термокороб. В Лунапарке его можно приобрести в офисе по адресу: Оптиков, д. 1, корп. 3, оф. 24. Стоимость — 1000 ₽. Наличие обязательно уточняй заранее. Также можно воспользоваться ссылкой на точки выдачи."
+    }
+  ];
 
   if (tg) {
     tg.ready();
@@ -52,7 +86,7 @@
       '</div></div>';
   }
 
-  async function requestApi(path) {
+  async function requestApi(path, extraPayload) {
     if (!tg || !tg.initData) {
       const error = new Error("Приложение нужно открыть из Telegram, через меню бота.");
       error.code = "telegram_required";
@@ -63,7 +97,7 @@
       headers: { "Content-Type": "application/json" },
       credentials: "same-origin",
       cache: "no-store",
-      body: JSON.stringify({ init_data: tg.initData })
+      body: JSON.stringify(Object.assign({ init_data: tg.initData }, extraPayload || {}))
     });
     let payload = {};
     try { payload = await response.json(); } catch (_) {}
@@ -182,6 +216,8 @@
       '<section class="section"><div class="section-head"><h2>Быстрый доступ</h2></div><div class="quick-grid">' +
       '<button class="quick-card" data-action="adjustments"><span class="quick-icon">⚖️</span><span class="quick-title">Корректировки</span></button>' +
       '<button class="quick-card" data-tab="profile"><span class="quick-icon">👤</span><span class="quick-title">Мой профиль</span></button>' +
+      '<button class="quick-card" data-tab="help"><span class="quick-icon">🤖</span><span class="quick-title">ИИ-помощник</span></button>' +
+      '<button class="quick-card" data-tab="help"><span class="quick-icon">📚</span><span class="quick-title">Обучение</span></button>' +
       '<a class="quick-card" href="' + escapeHtml((d.links || {}).support || "#") + '" target="_blank" rel="noopener"><span class="quick-icon">💬</span><span class="quick-title">Поддержка</span></a>' +
       '<a class="quick-card" href="' + escapeHtml((d.links || {}).thermobox || "#") + '" target="_blank" rel="noopener"><span class="quick-icon">🎒</span><span class="quick-title">Термокороб</span></a>' +
       '</div></section><div class="footnote">Данные обновляются из систем парка и могут поступать с задержкой.</div>';
@@ -235,6 +271,65 @@
       '</div><div class="footnote">Профиль синхронизируется с данными парка Яндекс Про.</div>';
   }
 
+  function renderHelp() {
+    const links = state.data.links || {};
+    const messages = state.aiMessages.map(function (item) {
+      const cls = item.role === "user" ? "user" : "assistant";
+      return '<div class="chat-bubble ' + cls + '">' + escapeHtml(item.text) + '</div>';
+    }).join("");
+    const chatContent = messages || '<div class="ai-empty">Задай вопрос о работе, выплатах, заказах или Яндекс Про. ИИ-помощник использует действующую базу знаний Лунапарка.</div>';
+    const guideCards = GUIDE_TOPICS.map(function (item) {
+      return '<button class="guide-card" data-guide="' + item.id + '"><span class="guide-icon">' + item.icon +
+        '</span><span class="guide-title">' + escapeHtml(item.title) + '</span><span class="guide-arrow">›</span></button>';
+    }).join("");
+    return renderTopbar() + '<h1 class="view-title">Помощь и обучение</h1>' +
+      '<section class="ai-card"><div class="ai-card-title"><span>🤖</span><div><strong>ИИ-помощник Лунапарка</strong><div class="muted">Ответит на вопросы по работе и сервисам</div></div></div>' +
+      '<div class="ai-chat">' + chatContent + (state.aiLoading ? '<div class="chat-bubble assistant typing">Готовлю ответ…</div>' : '') + '</div>' +
+      '<form id="aiForm" class="ai-form"><textarea id="aiQuestion" class="ai-input" maxlength="400" rows="2" placeholder="Например: почему не пришла выплата?" ' +
+      (state.aiLoading ? 'disabled' : '') + '></textarea><button class="ai-send" type="submit" ' +
+      (state.aiLoading ? 'disabled' : '') + '>Отправить</button></form>' +
+      '<div class="ai-disclaimer">Не отправляй пароли, коды подтверждения и данные банковских карт.</div></section>' +
+      '<section class="section"><div class="section-head"><h2>Инструкции для курьера</h2><span class="muted">Коротко и по делу</span></div>' +
+      '<div class="guide-list">' + guideCards + '</div></section>' +
+      '<section class="section"><div class="section-head"><h2>Полезные ссылки</h2></div><div class="link-stack">' +
+      '<a class="action-link" href="' + escapeHtml(links.support || "#") + '" target="_blank" rel="noopener">Поддержка Лунапарка <span>↗</span></a>' +
+      '<a class="action-link" href="' + escapeHtml(links.study || "#") + '" target="_blank" rel="noopener">Группа обучения <span>↗</span></a>' +
+      '<a class="action-link" href="' + escapeHtml(links.courier_chat || "#") + '" target="_blank" rel="noopener">Чат курьеров <span>↗</span></a>' +
+      '</div></section>';
+  }
+
+  function renderGuide() {
+    const guide = GUIDE_TOPICS.find(function (item) { return item.id === state.guideId; });
+    if (!guide) {
+      state.view = "help";
+      return renderHelp();
+    }
+    return renderTopbar() + '<button class="section-link" data-tab="help">← Назад к помощи</button>' +
+      '<div class="guide-detail"><div class="guide-detail-icon">' + guide.icon + '</div><h1>' + escapeHtml(guide.title) + '</h1>' +
+      '<div class="guide-body">' + escapeHtml(guide.body).replace(/\n/g, "<br><br>") + '</div>' +
+      '<button class="primary-button" data-tab="help">Вернуться к инструкциям</button></div>' +
+      '<section class="section"><a class="action-link" href="' + escapeHtml((state.data.links || {}).study || "#") +
+      '" target="_blank" rel="noopener">Открыть группу обучения <span>↗</span></a></section>';
+  }
+
+  async function askAi(question) {
+    const clean = String(question || "").trim();
+    if (clean.length < 3 || state.aiLoading) return;
+    state.aiMessages.push({ role: "user", text: clean });
+    state.aiLoading = true;
+    state.view = "help";
+    render();
+    try {
+      const result = await requestApi("/api/miniapp/ask", { message: clean });
+      state.aiMessages.push({ role: "assistant", text: result.answer || "Не получилось подготовить ответ." });
+    } catch (error) {
+      state.aiMessages.push({ role: "assistant", text: error.message || "ИИ-помощник временно недоступен." });
+    } finally {
+      state.aiLoading = false;
+      render();
+    }
+  }
+
   function renderAdjustments() {
     if (state.adjustmentsLoading) {
       return renderTopbar() + '<h1 class="view-title">Корректировки</h1><div class="empty-state">Загружаем данные…</div>';
@@ -259,10 +354,11 @@
   }
 
   function renderNav() {
-    if (state.view === "adjustments") return "";
+    if (state.view === "adjustments" || state.view === "guide") return "";
     const tabs = [
       { id: "home", icon: "⌂", title: "Главная" },
       { id: "stats", icon: "▥", title: "Статистика" },
+      { id: "help", icon: "✦", title: "Помощь" },
       { id: "profile", icon: "◉", title: "Профиль" }
     ];
     let html = '<nav class="bottom-nav"><div class="nav-inner">';
@@ -281,6 +377,8 @@
     if (state.view === "home") html = renderHome();
     else if (state.view === "stats") html = renderStats();
     else if (state.view === "profile") html = renderProfile();
+    else if (state.view === "help") html = renderHelp();
+    else if (state.view === "guide") html = renderGuide();
     else if (state.view === "adjustments") html = renderAdjustments();
     root.innerHTML = html + renderNav();
     if (state.refreshing) root.classList.add("refreshing");
@@ -294,6 +392,15 @@
     else window.open(url, "_blank", "noopener");
   }
 
+  root.addEventListener("submit", async function (event) {
+    if (event.target && event.target.id === "aiForm") {
+      event.preventDefault();
+      const input = document.getElementById("aiQuestion");
+      const question = input ? input.value : "";
+      await askAi(question);
+    }
+  });
+
   root.addEventListener("click", async function (event) {
     const link = event.target.closest("a[href]");
     if (link) {
@@ -306,6 +413,12 @@
     }
     const control = event.target.closest("[data-tab],[data-period],[data-action]");
     if (!control) return;
+    if (control.dataset.guide) {
+      state.guideId = control.dataset.guide;
+      state.view = "guide";
+      render();
+      return;
+    }
     if (control.dataset.tab) {
       state.view = control.dataset.tab;
       render();
