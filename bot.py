@@ -431,6 +431,13 @@ DRIVER_STATS_CACHE: dict[str, dict[str, Any]] = {}
 ADMIN_ORDERS_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
 DRIVER_STATS_TTL_SEC = 180
 
+# Помесячный архив заказов и итогов конкретного профиля курьера.
+DRIVER_MONTH_ORDERS_CACHE: dict[str, dict[str, Any]] = {}
+MONTHLY_COURIER_SUMMARIES: dict[str, dict[str, Any]] = {}
+_MONTHLY_ORDER_LOCKS: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+MONTH_ORDER_CACHE_TTL_SEC = 300
+MONTH_ORDER_FULL_SYNC_TTL_SEC = 86400
+
 DRIVER_FINES_CACHE: dict[str, dict[str, Any]] = {}
 DRIVER_FINES_TTL_SEC = 300
 # Сырые транзакции для дохода и корректировок. Ключ — парк + профиль курьера.
@@ -461,6 +468,22 @@ def _load_fleet_response_cache() -> None:
     transactions = raw.get("transactions", {})
     park_transactions = raw.get("park_transactions", {})
     park_orders = raw.get("park_orders", {})
+    driver_month_orders = raw.get("driver_month_orders", {})
+    monthly_courier_summaries = raw.get("monthly_courier_summaries", {})
+    if isinstance(driver_month_orders, dict):
+        for key, item in driver_month_orders.items():
+            if isinstance(item, dict) and isinstance(item.get("items"), list):
+                DRIVER_MONTH_ORDERS_CACHE[str(key)] = {
+                    "month": str(item.get("month") or ""),
+                    "updated_at": float(item.get("updated_at") or 0),
+                    "last_full_sync": float(item.get("last_full_sync") or 0),
+                    "stale": bool(item.get("stale", False)),
+                    "items": [x for x in item["items"] if isinstance(x, dict)],
+                }
+    if isinstance(monthly_courier_summaries, dict):
+        for key, item in monthly_courier_summaries.items():
+            if isinstance(item, dict):
+                MONTHLY_COURIER_SUMMARIES[str(key)] = item
     if isinstance(park_orders, dict):
         for key, item in park_orders.items():
             if isinstance(item, dict) and isinstance(item.get("items"), list):
@@ -516,6 +539,8 @@ def _save_fleet_response_cache() -> None:
             "transactions": DRIVER_TRANSACTIONS_CACHE,
             "park_transactions": PARK_TRANSACTIONS_CACHE,
             "park_orders": PARK_ORDERS_CACHE,
+            "driver_month_orders": DRIVER_MONTH_ORDERS_CACHE,
+            "monthly_courier_summaries": MONTHLY_COURIER_SUMMARIES,
         })
     except Exception:
         logger.exception("Не удалось сохранить Fleet response cache")
