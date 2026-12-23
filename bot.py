@@ -4722,12 +4722,12 @@ async def _post_fleet_with_retry(
                 "Fleet API transport failure: group=%s endpoint=%s attempt=%s/%s exception_type=%s elapsed_ms=%s detail=%r",
                 group, path, attempt + 1, max_attempts, type(exc).__name__, elapsed_ms, str(exc)[:160],
             )
-            if isinstance(exc, (aiohttp.ClientConnectorError, aiohttp.ServerDisconnectedError, aiohttp.ClientOSError)):
-                try:
-                    await _recover_fleet_http_session(http_session)
-                    http_session = await _get_fleet_http_session()
-                except Exception:
-                    logger.debug("Fleet HTTP session reset failed", exc_info=True)
+            try:
+                # Includes asyncio TimeoutError: the failure may be in DNS/socket connect,
+                # not only in a fully established HTTP request.
+                await _recover_fleet_http_session(http_session)
+            except Exception:
+                logger.debug("Fleet DNS/session recovery failed", exc_info=True)
 
         if retryable:
             if attempt + 1 >= max_attempts:
