@@ -5635,15 +5635,14 @@ async def _get_cached_driver_transactions(
             and cached
             and not cached.get("stale")
             and cache_age < TRANSACTION_CACHE_TTL_SEC
-            and cached_items
         ):
             return cached_items
 
         last_full_sync = float((cached or {}).get("last_full_sync") or 0)
         full_sync_due = (
-            not last_full_sync
+            not isinstance(cached, dict)
+            or not last_full_sync
             or now_ts - last_full_sync >= 86400
-            or not cached_items
         )
         # Полная история нужна раз в сутки; при каждом входе обновляем только последние 48 часов.
         dt_from = history_from if full_sync_due else max(history_from, now_utc - timedelta(hours=48))
@@ -5673,7 +5672,7 @@ async def _get_cached_driver_transactions(
             )
             return items
         except Exception as exc:
-            if cached_items:
+            if isinstance(cached, dict) and isinstance(cached.get("items"), list):
                 cached["stale"] = True
                 logger.warning(
                     "Fleet courier transactions: API unavailable, use courier cache driver=%s count=%s error=%s",
@@ -5737,6 +5736,7 @@ async def _get_driver_income_refresh(
     weekday_sums: dict[int, float] = defaultdict(float)
     active_days: set[str] = set()
     categories: dict[str, float] = defaultdict(float)
+    monthly_totals: dict[str, float] = defaultdict(float)
     used = 0
 
     for tx in txs:
@@ -5761,6 +5761,7 @@ async def _get_driver_income_refresh(
         if dt >= day_start:
             totals["today"] += amount
         local = dt.astimezone(MSK_TZ)
+        monthly_totals[local.strftime("%Y-%m")] += amount
         weekday_sums[local.weekday()] += amount
         active_days.add(local.strftime("%Y-%m-%d"))
 
@@ -5776,11 +5777,18 @@ async def _get_driver_income_refresh(
         if top_val > 0:
             best_weekday = top_idx
 
+    current_month_key = now_local.strftime("%Y-%m")
+    previous_month_key = (now_local.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+    monthly_totals[current_month_key] = round(monthly_totals.get(current_month_key, 0.0), 2)
+    monthly_totals[previous_month_key] = round(monthly_totals.get(previous_month_key, 0.0), 2)
+
     data = {
         "today": round(totals["today"], 2),
         "week": round(totals["week"], 2),
         "prev_week": round(totals["prev_week"], 2),
         "month": round(totals["month"], 2),
+        "monthly_totals": {key: round(value, 2) for key, value in monthly_totals.items()},
+        "history_days": 60,
         "tx_count": used,
         "best_weekday": best_weekday,
         "stale": bool(
