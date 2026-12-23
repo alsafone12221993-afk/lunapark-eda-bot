@@ -39,20 +39,9 @@ jobs:
           test -s miniapp/index.html
           test -s miniapp/app.css
           test -s miniapp/app.js
-          grep -q 'handle_miniapp_bootstrap' bot.py
-          grep -q 'handle_miniapp_stats' bot.py
-          grep -q 'handle_miniapp_monthly_history' bot.py
-          grep -q 'fleet_courier_sync_worker' bot.py
-          grep -q 'fleet_courier_sync_state' bot.py
-          grep -q 'fleet_courier_monthly_summaries' bot.py
-          grep -q 'FOR UPDATE SKIP LOCKED' bot.py
-          grep -q 'Circuit OPEN' bot.py
-          grep -q 'handle_miniapp_ask' bot.py
           test -s migrations/001_fleet_reliability.sql
           test -s tests/test_fleet_reliability.py
-          grep -q 'Открой личный кабинет: здесь твой баланс' bot.py
-          grep -q 'Открыть личный кабинет' bot.py
-          ! grep -q 'Выбери раздел личного кабинета' bot.py
+          test -s tests/test_repository_contracts.py
           grep -q 'cabinet_back_start' bot.py
           grep -q '_fetch_driver_profile_by_id' bot.py
           grep -q '/v2/parks/driver-profiles/transactions/list' bot.py
