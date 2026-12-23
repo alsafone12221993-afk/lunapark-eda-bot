@@ -39,7 +39,6 @@ class RepositoryContracts(unittest.TestCase):
         self.assertIn('period-select', self.admin_js)
 
     def test_fleet_circuit_does_not_send_telegram_alerts(self):
-        self.assertIn('Technical', self.bot) if False else None
         circuit_block = self.bot.split('def _fleet_circuit_failure', 1)[1].split('async def _fleet_retry_sleep', 1)[0]
         self.assertNotIn('create_task(_notify_fleet_circuit_open', circuit_block)
         self.assertNotIn('await tg_send_text(', circuit_block)
