@@ -108,7 +108,8 @@
       throw error;
     }
     const controller = new AbortController();
-    const timeoutId = setTimeout(function () { controller.abort(); }, 30000);
+    const timeoutMs = path === "/api/miniapp/stats" ? 65000 : 30000;
+    const timeoutId = setTimeout(function () { controller.abort(); }, timeoutMs);
     try {
       const response = await fetch(path, {
         method: "POST",
@@ -611,6 +612,7 @@
       console.warn("LUNAPARK Mini App auto-refresh:", error && error.message ? error.message : error);
     } finally {
       state.autoRefreshing = false;
+      state.lastDataRefreshAt = Date.now();
       if (state.view === "home" || state.view === "stats" || state.view === "profile") {
         render();
       }
