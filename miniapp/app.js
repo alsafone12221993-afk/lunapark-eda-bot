@@ -16,7 +16,10 @@
     guideId: null,
     loading: true,
     error: null,
-    refreshing: false
+    refreshing: false,
+    statsLoaded: false,
+    statsLoading: false,
+    statsError: null
   };
 
   const GUIDE_TOPICS = [
@@ -92,27 +95,44 @@
       error.code = "telegram_required";
       throw error;
     }
-    const response = await fetch(path, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      credentials: "same-origin",
-      cache: "no-store",
-      body: JSON.stringify(Object.assign({ init_data: tg.initData }, extraPayload || {}))
-    });
-    let payload = {};
-    try { payload = await response.json(); } catch (_) {}
-    if (!response.ok || !payload.ok) {
-      const error = new Error(payload.message || "Не удалось получить данные.");
-      error.code = payload.error || "request_failed";
-      error.status = response.status;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(function () { controller.abort(); }, 30000);
+    try {
+      const response = await fetch(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        cache: "no-store",
+        signal: controller.signal,
+        body: JSON.stringify(Object.assign({ init_data: tg.initData }, extraPayload || {}))
+      });
+      let payload = {};
+      try { payload = await response.json(); } catch (_) {}
+      if (!response.ok || !payload.ok) {
+        const error = new Error(payload.message || "Не удалось получить данные.");
+        error.code = payload.error || "request_failed";
+        error.status = response.status;
+        throw error;
+      }
+      return payload;
+    } catch (error) {
+      if (error && error.name === "AbortError") {
+        const timeoutError = new Error("Сервис парка долго отвечает. Баланс уже доступен, статистику можно попробовать загрузить позже.");
+        timeoutError.code = "request_timeout";
+        throw timeoutError;
+      }
       throw error;
+    } finally {
+      clearTimeout(timeoutId);
     }
-    return payload;
   }
 
   async function loadDashboard() {
     state.loading = true;
     state.error = null;
+    state.statsLoaded = false;
+    state.statsLoading = false;
+    state.statsError = null;
     render();
     try {
       state.data = await requestApi("/api/miniapp/bootstrap");
@@ -126,6 +146,27 @@
     }
     if (state.data) render();
     else renderError(state.error);
+  }
+
+  async function loadStats(force) {
+    if (!state.data || state.statsLoading) return;
+    if (state.statsLoaded && !force) return;
+    state.statsLoading = true;
+    state.statsError = null;
+    render();
+    try {
+      const result = await requestApi("/api/miniapp/stats");
+      state.data.income = result.income || {};
+      state.data.stats = result.stats || {};
+      state.data.bonus = result.bonus || {};
+      state.data.statsWarnings = result.warnings || [];
+      state.statsLoaded = true;
+    } catch (error) {
+      state.statsError = error;
+    } finally {
+      state.statsLoading = false;
+    }
+    render();
   }
 
   async function loadAdjustments() {
@@ -182,11 +223,11 @@
     const stats = d.stats || {};
     const week = (stats.periods || {}).week || {};
     const bonus = d.bonus || {};
-    const first = p.first_name || String(p.name || "друг").split(/\s+/)[1] || "друг";
+    const first = p.first_name || String(p.name || "друг").split(/\\s+/)[1] || "друг";
     const stale = d.data_stale ? '<span class="balance-badge">Сохранённые данные</span>' : '<span class="balance-badge">Данные парка</span>';
 
     let bonusHtml = "";
-    if (bonus.visible) {
+    if (state.statsLoaded && bonus.visible) {
       const done = Number(bonus.done || 0);
       const goal = Math.max(1, Number(bonus.goal_orders || 1));
       const width = Math.min(100, Math.round(done / goal * 100));
@@ -197,24 +238,34 @@
         '<div class="progress-caption"><span>' + done + ' из ' + goal + ' заказов</span><span>' + width + '%</span></div></div></section>';
     }
 
+    let statsPreview = "";
+    if (state.statsLoaded) {
+      statsPreview =
+        '<section class="section"><div class="section-head"><h2>Доход</h2><button class="section-link" data-tab="stats">Подробнее →</button></div>' +
+        '<div class="earnings-grid">' +
+        '<div class="earning-card"><div class="earning-label">Сегодня</div><div class="earning-value">' + escapeHtml(money(inc.today)) + '</div><div class="earning-caption">по операциям</div></div>' +
+        '<div class="earning-card"><div class="earning-label">С начала недели</div><div class="earning-value">' + escapeHtml(money(inc.week)) + '</div><div class="earning-caption">с понедельника</div></div>' +
+        '<div class="earning-card"><div class="earning-label">С начала месяца</div><div class="earning-value">' + escapeHtml(money(inc.month)) + '</div><div class="earning-caption">с 1-го числа</div></div>' +
+        '</div></section>' +
+        '<section class="section"><div class="section-head"><h2>Заказы за 7 дней</h2><button class="section-link" data-tab="stats">Вся статистика →</button></div>' +
+        '<div class="metric-grid">' + metric("Выполнено заказов", number(week.orders), "за последние 7 дней") +
+        metric("Расстояние", number(week.km, 1) + " км", !stats.ok ? "временно нет данных" : (week.km_missing > 0 ? "не по всем заказам" : "по данным маршрутов")) + '</div></section>' +
+        bonusHtml;
+    } else {
+      statsPreview = '<section class="section"><div class="section-head"><h2>Статистика и доход</h2><button class="section-link" data-tab="stats">Открыть →</button></div>' +
+        '<div class="empty-state">Подробные показатели загружаются отдельно, чтобы баланс открывался быстрее.</div></section>';
+    }
+
     return renderTopbar() +
       '<div class="greeting"><h1>Привет, ' + escapeHtml(first) + ' 👋</h1><p>' +
       escapeHtml(p.city || "Твой кабинет Лунапарка") + '</p></div>' +
       '<section class="balance-card"><div class="balance-label">Текущий баланс в парке</div>' +
       '<div class="balance-amount">' + escapeHtml(money(p.balance)) + '</div>' +
       '<div class="balance-note">По данным профиля Яндекс Про</div>' + stale + '</section>' +
-      '<section class="section"><div class="section-head"><h2>Доход</h2><button class="section-link" data-tab="stats">Подробнее →</button></div>' +
-      '<div class="earnings-grid">' +
-      '<div class="earning-card"><div class="earning-label">Сегодня</div><div class="earning-value">' + escapeHtml(money(inc.today)) + '</div><div class="earning-caption">по операциям</div></div>' +
-      '<div class="earning-card"><div class="earning-label">С начала недели</div><div class="earning-value">' + escapeHtml(money(inc.week)) + '</div><div class="earning-caption">с понедельника</div></div>' +
-      '<div class="earning-card"><div class="earning-label">С начала месяца</div><div class="earning-value">' + escapeHtml(money(inc.month)) + '</div><div class="earning-caption">с 1-го числа</div></div>' +
-      '</div></section>' +
-      '<section class="section"><div class="section-head"><h2>Заказы за 7 дней</h2><button class="section-link" data-tab="stats">Вся статистика →</button></div>' +
-      '<div class="metric-grid">' + metric("Выполнено заказов", number(week.orders), "за последние 7 дней") +
-      metric("Расстояние", number(week.km, 1) + " км", !stats.ok ? "временно нет данных" : (week.km_missing > 0 ? "не по всем заказам" : "по данным маршрутов")) + '</div></section>' +
-      bonusHtml +
+      statsPreview +
       '<section class="section"><div class="section-head"><h2>Быстрый доступ</h2></div><div class="quick-grid">' +
       '<button class="quick-card" data-action="adjustments"><span class="quick-icon">⚖️</span><span class="quick-title">Корректировки</span></button>' +
+      '<button class="quick-card" data-tab="stats"><span class="quick-icon">📊</span><span class="quick-title">Статистика</span></button>' +
       '<button class="quick-card" data-tab="profile"><span class="quick-icon">👤</span><span class="quick-title">Мой профиль</span></button>' +
       '<button class="quick-card" data-tab="help"><span class="quick-icon">🤖</span><span class="quick-title">ИИ-помощник</span></button>' +
       '<button class="quick-card" data-tab="help"><span class="quick-icon">📚</span><span class="quick-title">Обучение</span></button>' +
@@ -224,6 +275,19 @@
   }
 
   function renderStats() {
+    if (state.statsLoading) {
+      return renderTopbar() + '<h1 class="view-title">Моя статистика</h1><div class="empty-state">Загружаем заказы и операции парка…</div>';
+    }
+    if (state.statsError) {
+      return renderTopbar() + '<h1 class="view-title">Моя статистика</h1><div class="error-state">' +
+        '<h2>Не удалось загрузить показатели</h2><p>' + escapeHtml(state.statsError.message || "Попробуй ещё раз.") + '</p>' +
+        '<button class="primary-button" data-action="load-stats">Повторить загрузку</button></div>';
+    }
+    if (!state.statsLoaded) {
+      return renderTopbar() + '<h1 class="view-title">Моя статистика</h1><div class="empty-state">' +
+        'Заказы, километраж и доход по операциям загружаются отдельно от баланса.' +
+        '<button class="primary-button" data-action="load-stats">Загрузить статистику</button></div>';
+    }
     const d = state.data;
     const stats = d.stats || {};
     const periods = stats.periods || {};
@@ -233,6 +297,8 @@
       (Number(p.km_missing || 0) > 0 ? "Часть заказов пока без данных о расстоянии" :
       (Number(p.km_est || 0) > 0 ? "Часть расстояния рассчитана приблизительно" : "По данным маршрутов"));
     const earnings = p.earned;
+    const warnings = Array.isArray(d.statsWarnings) && d.statsWarnings.length
+      ? '<div class="info-note">Часть данных пока недоступна. Можно повторить загрузку позже.</div>' : "";
     return renderTopbar() + '<h1 class="view-title">Моя статистика</h1>' +
       '<div class="period-switch">' +
       '<button data-period="day" class="' + (state.period === "day" ? "active" : "") + '">Сегодня</button>' +
@@ -243,6 +309,7 @@
       '<div class="stats-row"><div><div class="stats-row-label">Заработано по заказам</div></div><div class="stats-row-value">' + escapeHtml(money(earnings)) + '</div></div>' +
       '<div class="stats-row"><div><div class="stats-row-label">Пройдено / проехано</div></div><div class="stats-row-value">' + escapeHtml(number(p.km, 1)) + ' км</div></div>' +
       '</section><div class="info-note">' + escapeHtml(kmNote) + '. Показатели рассчитаны за период: ' + escapeHtml(labels[state.period]) + '.</div>' +
+      warnings +
       '<section class="section"><div class="section-head"><h2>Доход по операциям</h2></div>' +
       '<div class="metric-grid">' + metric("Сегодня", money((d.income || {}).today), "доход без выводов и налогов") +
       metric("7 дней", money((d.income || {}).week), "с начала недели") +
@@ -422,6 +489,10 @@
     }
     if (control.dataset.tab) {
       state.view = control.dataset.tab;
+      if (state.view === "stats" && !state.statsLoaded) {
+        await loadStats(false);
+        return;
+      }
       render();
       return;
     }
@@ -434,6 +505,10 @@
       state.refreshing = true;
       state.view = state.view === "adjustments" ? "home" : state.view;
       await loadDashboard();
+      return;
+    }
+    if (control.dataset.action === "load-stats") {
+      await loadStats(true);
       return;
     }
     if (control.dataset.action === "adjustments") {
