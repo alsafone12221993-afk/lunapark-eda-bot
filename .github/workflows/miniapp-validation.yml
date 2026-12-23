@@ -33,5 +33,11 @@ jobs:
           test -s miniapp/app.css
           test -s miniapp/app.js
           grep -q 'handle_miniapp_bootstrap' bot.py
+          grep -q 'handle_miniapp_stats' bot.py
           grep -q 'handle_miniapp_ask' bot.py
+          grep -q 'view=stats' bot.py
+          grep -q '📊 Моя статистика' bot.py
+          grep -q '💰 Доход в парке' bot.py
+          grep -q 'initialView' miniapp/app.js
+          ! grep -q 'Открыть личный кабинет' bot.py
           ! grep -qi 'итоги 2026' bot.py
