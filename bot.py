@@ -10238,6 +10238,93 @@ async def handle_adminapp_dashboard(request: web.Request) -> web.Response:
     try:
         admin_id, payload = await _admin_miniapp_context(request)
         action = str(payload.get("action") or "dashboard").strip().lower()
+
+        if action == "users":
+            rows = _user_activity_rows()
+            users = []
+            for uid, rec, _activity in rows[:100]:
+                users.append({
+                    "id": uid,
+                    "name": str(rec.get("full_name") or "Пользователь")[:80],
+                    "username": str(rec.get("username") or "")[:64],
+                    "phone": str(rec.get("phone") or "")[:32],
+                    "last_action": str(rec.get("last_action") or "—")[:120],
+                    "last_seen": _fmt_activity_time(rec.get("last_seen_at") or rec.get("registered_at")),
+                    "blocked": bool(rec.get("is_blocked") or rec.get("chat_status") == "blocked"),
+                })
+            return web.json_response({"ok": True, "users": users, "total": len(rows)}, headers={"Cache-Control": "no-store"})
+
+        if action == "admins":
+            cfg = load_admin_config()
+            return web.json_response({
+                "ok": True,
+                "admins": cfg["admins"],
+                "superadmin_id": SUPERADMIN_ID,
+                "is_superadmin": is_superadmin_user(admin_id, admin_id),
+            }, headers={"Cache-Control": "no-store"})
+
+        if action == "add_admin":
+            if not is_superadmin_user(admin_id, admin_id):
+                raise MiniAppRequestError(403, "superadmin_required", "Управлять администраторами может только суперадмин.")
+            target = str(payload.get("telegram_id") or "").strip()
+            if not target.isdigit():
+                raise MiniAppRequestError(400, "invalid_id", "Telegram ID должен содержать только цифры.")
+            admins = add_admin_id(target)
+            return web.json_response({"ok": True, "admins": admins}, headers={"Cache-Control": "no-store"})
+
+        if action == "remove_admin":
+            if not is_superadmin_user(admin_id, admin_id):
+                raise MiniAppRequestError(403, "superadmin_required", "Управлять администраторами может только суперадмин.")
+            target = str(payload.get("telegram_id") or "").strip()
+            if not target.isdigit():
+                raise MiniAppRequestError(400, "invalid_id", "Некорректный Telegram ID.")
+            ok, admins = remove_admin_id(target)
+            if not ok:
+                raise MiniAppRequestError(400, "protected_admin", "Нельзя удалить суперадмина.")
+            return web.json_response({"ok": True, "admins": admins}, headers={"Cache-Control": "no-store"})
+
+        if action == "unbind":
+            if not is_superadmin_user(admin_id, admin_id):
+                raise MiniAppRequestError(403, "superadmin_required", "Сбрасывать привязки может только суперадмин.")
+            phone_raw = str(payload.get("phone") or "").strip()
+            if len(re.sub(r"\\D", "", phone_raw)) < 10:
+                raise MiniAppRequestError(400, "invalid_phone", "Введи полный номер телефона.")
+            phone = normalize_phone(phone_raw)
+            removed = unbind_phone_owner(phone)
+            return web.json_response({"ok": True, "removed": removed, "message": "Привязка сброшена." if removed else "Такой привязки нет."}, headers={"Cache-Control": "no-store"})
+
+        if action == "broadcast_preview":
+            message_text = str(payload.get("text") or "").strip()
+            if not message_text or len(message_text) > 3000:
+                raise MiniAppRequestError(400, "invalid_broadcast", "Текст должен содержать от 1 до 3000 символов.")
+            audience = len(_broadcast_targets())
+            if not audience:
+                raise MiniAppRequestError(400, "empty_audience", "В базе нет получателей.")
+            token = uuid.uuid4().hex
+            set_user_state(admin_id, "adminapp_broadcast_preview", {
+                "token": token, "text": message_text, "created_at": time.time(), "audience_count": audience,
+            })
+            return web.json_response({"ok": True, "token": token, "text": message_text, "audience": audience}, headers={"Cache-Control": "no-store"})
+
+        if action == "broadcast_cancel":
+            current = get_user_state(admin_id)
+            if current.get("step") == "adminapp_broadcast_preview":
+                clear_user_state(admin_id)
+            return web.json_response({"ok": True}, headers={"Cache-Control": "no-store"})
+
+        if action == "broadcast_send":
+            current = get_user_state(admin_id)
+            pending = current.get("data") if current.get("step") == "adminapp_broadcast_preview" else {}
+            token = str(payload.get("token") or "")
+            if not pending or not token or token != str(pending.get("token") or ""):
+                raise MiniAppRequestError(409, "preview_expired", "Предпросмотр не найден. Создай его заново.")
+            if time.time() - float(pending.get("created_at") or 0) > 600:
+                clear_user_state(admin_id)
+                raise MiniAppRequestError(410, "preview_expired", "Предпросмотр истёк. Создай его заново.")
+            clear_user_state(admin_id)
+            stats = await send_broadcast_campaign(admin_id, str(pending.get("text") or ""), campaign_type="manual")
+            return web.json_response({"ok": True, "result": stats}, headers={"Cache-Control": "no-store"})
+
         if action == "set_period":
             try:
                 days = int(payload.get("period_days"))
