@@ -5276,22 +5276,16 @@ async def show_courier_welcome(chat_id: int | str, driver: dict[str, Any]) -> No
         tpl.format(name=first_name, bonus_part=bonus_part),
         reply_markup=kb_courier_cabinet(show_bonus=show_bonus),
     )
-    # Две привычные кнопки открывают Mini App сразу на нужной вкладке.
-    # Inline Web App buttons передают подписанный Telegram initData.
+    # Одна кнопка открывает Mini App. Все разделы и переключение между ними
+    # находятся уже внутри приложения.
     if MINI_APP_URL:
-        separator = "&" if "?" in MINI_APP_URL else "?"
-        stats_url = f"{MINI_APP_URL}{separator}view=stats"
-        income_url = f"{MINI_APP_URL}{separator}view=home"
         await tg_send_text(
             chat_id,
-            "Выбери раздел личного кабинета:",
+            "📱 Открой личный кабинет: здесь твой баланс, доход, статистика, профиль и помощь.",
             reply_markup={
-                "inline_keyboard": [
-                    [
-                        {"text": "📊 Моя статистика", "web_app": {"url": stats_url}},
-                        {"text": "💰 Доход в парке", "web_app": {"url": income_url}},
-                    ]
-                ]
+                "inline_keyboard": [[
+                    {"text": "Открыть личный кабинет", "web_app": {"url": MINI_APP_URL}}
+                ]]
             },
         )
 
