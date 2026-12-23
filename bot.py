@@ -984,6 +984,12 @@ def kb_edit_field_choice(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def kb_courier_cabinet(show_bonus: bool = True) -> dict[str, Any]:
+    # Mini App replaces the old persistent courier keyboard.
+    # This removes keyboards already cached by Telegram for existing users too.
+    if MINI_APP_URL:
+        return {"remove_keyboard": True}
+
+    # Fallback for deployments where Mini App is not configured.
     rows: list[list[str | dict[str, Any]]] = []
     if show_bonus:
         rows.extend([
