@@ -9491,6 +9491,223 @@ async def wazzup_register_webhook() -> None:
         logger.exception("Wazzup: ошибка при обновлении адреса вебхука")
 
 
+async def _sync_one_registered_courier(job: dict[str, Any]) -> dict[str, Any]:
+    park_id = str(job.get("park_id") or "")
+    driver_id = str(job.get("driver_id") or "")
+    phone = normalize_phone(str(job.get("phone") or ""))
+    telegram_id = str(job.get("telegram_id") or "")
+    if not all((park_id, driver_id, phone)):
+        raise RuntimeError("sync roster entry is missing park_id, driver_id or verified phone")
+
+    park = get_park_by_id(park_id)
+    session = await _get_fleet_http_session()
+    driver = await asyncio.wait_for(
+        _fetch_driver_profile_by_id(session, park, driver_id, phone),
+        timeout=18,
+    )
+    if not driver:
+        raise RuntimeError("verified driver profile was not returned by Fleet API")
+
+    profile_cache_key = f"{park_id}:{driver_id}"
+    MINIAPP_DRIVER_PROFILE_CACHE[profile_cache_key] = {
+        "ts": time.time(),
+        "data": driver,
+    }
+
+    income_task = asyncio.create_task(
+        _get_driver_income(session, park, driver_id, force_refresh=False)
+    )
+    stats_task = asyncio.create_task(
+        _get_driver_orders_stats(
+            session,
+            park,
+            driver_id,
+            goal_start_dt=get_goal_start_dt(telegram_id) if telegram_id else datetime.now(timezone.utc) - timedelta(days=GOAL_DAYS),
+            force_refresh=False,
+        )
+    )
+    done, pending = await asyncio.wait({income_task, stats_task}, timeout=85)
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+
+    income_result = income_task.result() if income_task in done and not income_task.exception() else None
+    stats_result = stats_task.result() if stats_task in done and not stats_task.exception() else None
+
+    income = income_result if isinstance(income_result, dict) else {}
+    stats = stats_result if isinstance(stats_result, dict) else {}
+    income_ok = bool(income)
+    stats_ok = bool(stats.get("ok"))
+
+    if not income_ok and not stats_ok:
+        reasons = []
+        if income_task not in done:
+            reasons.append("income_timeout")
+        elif income_task.exception():
+            reasons.append(type(income_task.exception()).__name__)
+        if stats_task not in done:
+            reasons.append("orders_timeout")
+        elif stats_task.exception():
+            reasons.append(type(stats_task.exception()).__name__)
+        raise RuntimeError("both courier data sources failed: " + ",".join(reasons or ["empty_response"]))
+
+    if stats.get("monthly") or income.get("monthly_totals"):
+        _store_monthly_courier_summaries(park, driver, stats, income)
+
+    last_seen_at = _fleet_parse_iso(job.get("last_seen_at"))
+    await _persist_courier_snapshot_to_postgres(
+        park, driver, telegram_id=telegram_id, last_seen_at=last_seen_at
+    )
+
+    if _POSTGRES_POOL is not None:
+        await _POSTGRES_POOL.execute(
+            """
+            UPDATE fleet_courier_sync_state
+            SET work_status=$3, updated_at=NOW()
+            WHERE park_id=$1 AND driver_id=$2
+            """,
+            park_id, driver_id, str(driver.get("work_status") or ""),
+        )
+    else:
+        cache_key = str(job.get("_cache_key") or f"{park_id}:{driver_id}")
+        local_state = FLEET_SYNC_STATE_CACHE.setdefault(cache_key, dict(job))
+        local_state["work_status"] = str(driver.get("work_status") or "")
+        FLEET_SYNC_STATE_CACHE[cache_key] = local_state
+
+    return {
+        "driver_id": driver_id,
+        "income_ok": income_ok,
+        "orders_ok": stats_ok,
+        "transactions": len((DRIVER_TRANSACTIONS_CACHE.get(f"{park_id}:{driver_id}") or {}).get("items") or []),
+        "orders": sum(
+            len(item.get("items") or [])
+            for key, item in DRIVER_MONTH_ORDERS_CACHE.items()
+            if key.startswith(f"{park_id}:{driver_id}:") and isinstance(item, dict)
+        ),
+    }
+
+
+async def fleet_courier_sync_worker(worker_number: int) -> None:
+    logger.info(
+        "Fleet background sync worker started: worker=%s postgres=%s active_interval=%ss idle_interval=%ss",
+        worker_number,
+        _POSTGRES_POOL is not None,
+        FLEET_SYNC_ACTIVE_INTERVAL_SEC,
+        FLEET_SYNC_IDLE_INTERVAL_SEC,
+    )
+    while True:
+        try:
+            await _refresh_fleet_courier_roster()
+            job = await _claim_fleet_sync_job()
+            if not job:
+                await asyncio.sleep(8)
+                continue
+            park_id = str(job.get("park_id") or "")
+            driver_id = str(job.get("driver_id") or "")
+            try:
+                result = await _sync_one_registered_courier(job)
+                await _finish_fleet_sync_job(job, True)
+                logger.info(
+                    "Fleet background sync OK: worker=%s driver=%s income=%s orders=%s transactions=%s cached_orders=%s",
+                    worker_number, result["driver_id"], result["income_ok"],
+                    result["orders_ok"], result["transactions"], result["orders"],
+                )
+            except asyncio.CancelledError:
+                await _finish_fleet_sync_job(job, False, "worker_cancelled")
+                raise
+            except Exception as exc:
+                await _finish_fleet_sync_job(job, False, f"{type(exc).__name__}: {exc}")
+                logger.warning(
+                    "Fleet background sync failed: worker=%s park=%s driver=%s error=%s",
+                    worker_number, park_id, driver_id, type(exc).__name__,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Fleet background sync worker loop error: worker=%s", worker_number)
+            await asyncio.sleep(10)
+
+
+async def build_fleet_sync_status_text() -> str:
+    lines = [
+        "🔧 FLEET SYNC — СОСТОЯНИЕ",
+        "",
+        f"Хранилище: {'PostgreSQL' if _POSTGRES_POOL is not None else 'локальный JSON (один экземпляр)'}",
+        f"Интервалы: активные {FLEET_SYNC_ACTIVE_INTERVAL_SEC // 60} мин · остальные {FLEET_SYNC_IDLE_INTERVAL_SEC // 60} мин",
+        f"Воркеры: {FLEET_SYNC_WORKERS}",
+    ]
+    if _POSTGRES_POOL is not None:
+        try:
+            row = await _POSTGRES_POOL.fetchrow(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    COUNT(*) FILTER (WHERE last_sync_at >= NOW() - INTERVAL '15 minutes') AS fresh_15m,
+                    COUNT(*) FILTER (WHERE next_sync_at <= NOW() AND (lease_until IS NULL OR lease_until < NOW())) AS due,
+                    COUNT(*) FILTER (WHERE lease_until >= NOW()) AS leased,
+                    COUNT(*) FILTER (WHERE fail_count > 0) AS with_errors,
+                    MAX(last_sync_at) AS last_success
+                FROM fleet_courier_sync_state
+                """
+            )
+            lines.extend([
+                "",
+                f"Привязанных курьеров: {int(row['total'] or 0)}",
+                f"Обновлены за 15 минут: {int(row['fresh_15m'] or 0)}",
+                f"Ожидают синхронизации: {int(row['due'] or 0)}",
+                f"В работе: {int(row['leased'] or 0)}",
+                f"С ошибками: {int(row['with_errors'] or 0)}",
+                f"Последняя успешная синхронизация: {row['last_success'].astimezone(MSK_TZ).strftime('%d.%m %H:%M:%S') if row['last_success'] else 'ещё не было'}",
+            ])
+            errors = await _POSTGRES_POOL.fetch(
+                """
+                SELECT driver_id, fail_count, last_error
+                FROM fleet_courier_sync_state
+                WHERE fail_count > 0 AND last_error IS NOT NULL
+                ORDER BY fail_count DESC, updated_at DESC
+                LIMIT 5
+                """
+            )
+            if errors:
+                lines += ["", "Последние ошибки:"]
+                for error in errors:
+                    lines.append(
+                        f"• {str(error['driver_id'])[:10]}: {int(error['fail_count'])} попыток — {str(error['last_error'])[:100]}"
+                    )
+        except Exception as exc:
+            lines.append(f"Ошибка чтения состояния PostgreSQL: {type(exc).__name__}")
+    else:
+        states = [item for item in FLEET_SYNC_STATE_CACHE.values() if isinstance(item, dict)]
+        now_ts = time.time()
+        due = sum(1 for item in states if float(item.get("next_sync_at") or 0) <= now_ts)
+        leased = sum(1 for item in states if float(item.get("lease_until") or 0) > now_ts)
+        errors = sum(1 for item in states if int(item.get("fail_count") or 0) > 0)
+        lines.extend([
+            "",
+            f"Привязанных курьеров: {len(states)}",
+            f"Ожидают синхронизации: {due}",
+            f"В работе: {leased}",
+            f"С ошибками: {errors}",
+        ])
+
+    async with FLEET_METRICS_LOCK:
+        metrics = {key: dict(value) for key, value in FLEET_REQUEST_METRICS.items()}
+    lines += ["", "Fleet API за время работы процесса:"]
+    for group, item in sorted(metrics.items()):
+        lines.append(
+            f"• {group}: запросов {item.get('requests', 0)}, тайм-аутов {item.get('timeouts', 0)}, 5xx {item.get('http_5xx', 0)}, повторов успешных {item.get('retry_success', 0)}"
+        )
+    open_circuits = [
+        f"{name} ({max(0, int(state.get('opened_until', 0) - time.monotonic()))}с)"
+        for name, state in FLEET_CIRCUIT_STATE.items()
+        if float(state.get("opened_until") or 0) > time.monotonic()
+    ]
+    lines += ["", "Circuit breaker: " + (", ".join(open_circuits) if open_circuits else "закрыт")]
+    lines += ["", "Команда обновляет данные в фоне независимо от открытого Mini App."]
+    return "\n".join(lines)[:3900]
+
+
 async def on_startup(app: web.Application) -> None:
     postgres_ready = await _init_postgres_cache()
     if postgres_ready:
