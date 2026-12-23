@@ -438,6 +438,19 @@ _MONTHLY_ORDER_LOCKS: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 MONTH_ORDER_CACHE_TTL_SEC = 300
 MONTH_ORDER_FULL_SYNC_TTL_SEC = 86400
 
+# Background synchronization defaults: active/recent couriers every 5 minutes,
+# dormant linked couriers every hour. API concurrency stays intentionally low.
+FLEET_SYNC_ACTIVE_INTERVAL_SEC = max(300, int(os.getenv("FLEET_SYNC_ACTIVE_INTERVAL_SEC", "300")))
+FLEET_SYNC_IDLE_INTERVAL_SEC = max(900, int(os.getenv("FLEET_SYNC_IDLE_INTERVAL_SEC", "3600")))
+FLEET_SYNC_ROSTER_REFRESH_SEC = max(15, int(os.getenv("FLEET_SYNC_ROSTER_REFRESH_SEC", "60")))
+FLEET_SYNC_WORKERS = max(1, min(4, int(os.getenv("FLEET_SYNC_WORKERS", "2"))))
+FLEET_SYNC_LEASE_SEC = max(90, int(os.getenv("FLEET_SYNC_LEASE_SEC", "180")))
+FLEET_SYNC_STATE_CACHE: dict[str, dict[str, Any]] = {}
+_FLEET_SYNC_ROSTER_LOCK = asyncio.Lock()
+_FLEET_SYNC_LOCAL_CLAIM_LOCK = asyncio.Lock()
+_FLEET_SYNC_LAST_ROSTER_REFRESH = 0.0
+_FLEET_SYNC_ACTIVE_TASKS: set[asyncio.Task] = set()
+
 DRIVER_FINES_CACHE: dict[str, dict[str, Any]] = {}
 DRIVER_FINES_TTL_SEC = 300
 # Сырые транзакции для дохода и корректировок. Ключ — парк + профиль курьера.
@@ -470,6 +483,11 @@ def _load_fleet_response_cache() -> None:
     park_orders = raw.get("park_orders", {})
     driver_month_orders = raw.get("driver_month_orders", {})
     monthly_courier_summaries = raw.get("monthly_courier_summaries", {})
+    sync_state = raw.get("fleet_sync_state", {})
+    if isinstance(sync_state, dict):
+        for key, item in sync_state.items():
+            if isinstance(item, dict):
+                FLEET_SYNC_STATE_CACHE[str(key)] = dict(item)
     if isinstance(driver_month_orders, dict):
         for key, item in driver_month_orders.items():
             if isinstance(item, dict) and isinstance(item.get("items"), list):
@@ -541,6 +559,7 @@ def _save_fleet_response_cache() -> None:
             "park_orders": PARK_ORDERS_CACHE,
             "driver_month_orders": DRIVER_MONTH_ORDERS_CACHE,
             "monthly_courier_summaries": MONTHLY_COURIER_SUMMARIES,
+            "fleet_sync_state": FLEET_SYNC_STATE_CACHE,
         })
     except Exception:
         logger.exception("Не удалось сохранить Fleet response cache")
