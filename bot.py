@@ -2031,13 +2031,27 @@ def _reply_kb(
     }
 
 
+def _admin_miniapp_url() -> str:
+    """Build the admin Mini App URL on the same HTTPS host as the courier Mini App."""
+    if not MINI_APP_URL:
+        return ""
+    parsed = urllib.parse.urlsplit(MINI_APP_URL)
+    if parsed.scheme != "https" or not parsed.netloc:
+        return ""
+    return f"{parsed.scheme}://{parsed.netloc}/adminapp"
+
+
 def kb_start_menu(is_admin: bool = False) -> dict[str, Any]:
     rows: list[list[str | dict[str, Any]]] = [
         ["🚀 Подключиться", "✅ Уже курьер"],
         ["❓ Помощь"],
     ]
     if is_admin:
-        rows.append(["🛠 Админка"])
+        admin_url = _admin_miniapp_url()
+        if admin_url:
+            rows.append([{"text": "🛠 Админ-панель", "web_app": {"url": admin_url}}])
+        else:
+            rows.append(["🛠 Админка"])
     return _reply_kb(rows)
 
 
@@ -4545,26 +4559,16 @@ def _fleet_circuit_failure(group: str, reason: str) -> None:
     now_wall = time.time()
     if now_wall - FLEET_CIRCUIT_LAST_ALERT.get(group, 0.0) >= FLEET_CIRCUIT_ALERT_COOLDOWN_SEC:
         FLEET_CIRCUIT_LAST_ALERT[group] = now_wall
-        try:
-            asyncio.get_running_loop().create_task(_notify_fleet_circuit_open(group, cooldown, reason))
-        except RuntimeError:
-            pass
+        # Технические уведомления не отправляем в личные сообщения.
+        # Состояние Circuit Breaker доступно администраторам в Mini App и логах.
 
 
 async def _notify_fleet_circuit_open(group: str, cooldown: int, reason: str) -> None:
-    if not TELEGRAM_BOT_TOKEN or WAZZUP_ENABLED or not SUPERADMIN_ID:
-        return
-    try:
-        await tg_send_text(
-            SUPERADMIN_ID,
-            "⚠️ Fleet API временно нестабилен.\n\n"
-            f"Группа запросов: {group}\n"
-            f"Пауза защитного механизма: {cooldown} сек.\n"
-            f"Причина: {reason[:160]}\n\n"
-            "Бот сохранит последние данные и автоматически повторит синхронизацию.",
-        )
-    except Exception:
-        logger.exception("Не удалось отправить администратору уведомление о Circuit Breaker")
+    """Fleet failures are internal diagnostics; never message couriers or admins."""
+    logger.warning(
+        "Fleet circuit status recorded for admin dashboard: group=%s cooldown_sec=%s reason=%s",
+        group, cooldown, str(reason)[:200],
+    )
 
 
 async def _fleet_retry_sleep(
@@ -8439,10 +8443,20 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
 
     if is_adm and norm_cmd in ("админка", "сводка за период"):
         clear_user_state(chat_id)
-        await send_ephemeral_text(chat_id, "Собираю сводку и лайв-статус курьеров...", reply_markup=kb_admin_menu(is_super), ttl_sec=8)
-        p_days = get_admin_period_days()
-        summary_txt = await build_admin_summary_text(p_days)
-        await tg_send_text(chat_id, summary_txt, reply_markup=kb_admin_menu(is_super))
+        admin_url = _admin_miniapp_url()
+        if admin_url:
+            await tg_send_text(
+                chat_id,
+                "🛠 <b>Админ-панель ЛунапаркЕда</b>\n\n"
+                "Открой панель, чтобы посмотреть сводку, состояние Fleet API и синхронизации.",
+                reply_markup={"inline_keyboard": [[{
+                    "text": "📊 Открыть админ-панель",
+                    "web_app": {"url": admin_url},
+                }]]},
+                parse_mode="HTML",
+            )
+        else:
+            await tg_send_text(chat_id, "🛠 Админка", reply_markup=kb_admin_menu(is_super))
         return
 
     if is_adm and norm_cmd == "период":
@@ -10182,6 +10196,111 @@ async def handle_miniapp_js(request: web.Request) -> web.Response:
     return web.FileResponse(path, headers={"Cache-Control": "public, max-age=300"})
 
 
+async def _admin_miniapp_context(request: web.Request) -> tuple[str, dict[str, Any]]:
+    try:
+        payload = await request.json()
+    except Exception:
+        raise MiniAppRequestError(400, "invalid_request", "Некорректный запрос приложения.")
+    if not isinstance(payload, dict):
+        raise MiniAppRequestError(400, "invalid_request", "Некорректный запрос приложения.")
+    telegram_user = _validate_miniapp_init_data(str(payload.get("init_data") or ""))
+    admin_id = str(int(telegram_user["id"]))
+    if not is_admin_user(admin_id, admin_id):
+        raise MiniAppRequestError(403, "admin_required", "Доступ разрешён только администраторам Лунапарка.")
+    return admin_id, payload
+
+
+async def handle_adminapp_index(request: web.Request) -> web.Response:
+    del request
+    path = os.path.join(MINI_APP_DIR, "admin.html")
+    if not os.path.isfile(path):
+        return web.Response(text="Admin Mini App assets are missing", status=404)
+    return web.FileResponse(path, headers={"Cache-Control": "no-cache"})
+
+
+async def handle_adminapp_css(request: web.Request) -> web.Response:
+    del request
+    path = os.path.join(MINI_APP_DIR, "admin.css")
+    if not os.path.isfile(path):
+        return web.Response(text="Admin Mini App stylesheet is missing", status=404)
+    return web.FileResponse(path, headers={"Cache-Control": "public, max-age=300"})
+
+
+async def handle_adminapp_js(request: web.Request) -> web.Response:
+    del request
+    path = os.path.join(MINI_APP_DIR, "admin.js")
+    if not os.path.isfile(path):
+        return web.Response(text="Admin Mini App script is missing", status=404)
+    return web.FileResponse(path, headers={"Cache-Control": "public, max-age=300"})
+
+
+async def handle_adminapp_dashboard(request: web.Request) -> web.Response:
+    try:
+        admin_id, payload = await _admin_miniapp_context(request)
+        action = str(payload.get("action") or "dashboard").strip().lower()
+        if action == "set_period":
+            try:
+                days = int(payload.get("period_days"))
+            except (TypeError, ValueError):
+                raise MiniAppRequestError(400, "invalid_period", "Укажи период от 1 до 365 дней.")
+            if not 1 <= days <= 365:
+                raise MiniAppRequestError(400, "invalid_period", "Период должен быть от 1 до 365 дней.")
+            set_admin_period_days(days)
+
+        period_days = get_admin_period_days()
+        summary_text = "Сводка временно недоступна."
+        fleet_text = "Состояние Fleet временно недоступно."
+        try:
+            summary_text = await asyncio.wait_for(build_admin_summary_text(period_days), timeout=22)
+        except Exception as exc:
+            logger.warning("Admin Mini App: summary unavailable admin=%s error=%s", admin_id, type(exc).__name__)
+        try:
+            fleet_text = await asyncio.wait_for(build_fleet_sync_status_text(), timeout=10)
+        except Exception as exc:
+            logger.warning("Admin Mini App: Fleet status unavailable admin=%s error=%s", admin_id, type(exc).__name__)
+
+        circuit = []
+        now_mono = time.monotonic()
+        for group, state in sorted(FLEET_CIRCUIT_STATE.items()):
+            opened_until = float(state.get("opened_until") or 0)
+            remaining = max(0, int(opened_until - now_mono))
+            circuit.append({
+                "group": str(group),
+                "status": "Пауза" if remaining else "Работает",
+                "remaining_sec": remaining,
+                "failures": int(state.get("failures") or 0),
+                "last_reason": str(state.get("last_reason") or "")[:180],
+            })
+
+        async with FLEET_METRICS_LOCK:
+            metrics = {key: dict(value) for key, value in FLEET_REQUEST_METRICS.items()}
+
+        users_db = _read_json(USERS_FILE, {})
+        apps = _read_json(APPS_FILE, [])
+        payload_out = {
+            "ok": True,
+            "admin": {"id": admin_id, "superadmin": is_superadmin_user(admin_id, admin_id)},
+            "period_days": period_days,
+            "summary_text": summary_text,
+            "fleet_text": fleet_text,
+            "fleet_circuits": circuit,
+            "fleet_metrics": metrics,
+            "users_total": len(users_db) if isinstance(users_db, dict) else 0,
+            "applications_total": len(apps) if isinstance(apps, list) else 0,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        return web.json_response(payload_out, headers={"Cache-Control": "no-store"})
+    except MiniAppRequestError as exc:
+        return _miniapp_error_response(exc)
+    except Exception:
+        logger.exception("Admin Mini App dashboard failed")
+        return web.json_response(
+            {"ok": False, "error": "temporarily_unavailable", "message": "Не удалось загрузить админ-панель."},
+            status=503,
+            headers={"Cache-Control": "no-store"},
+        )
+
+
 async def handle_miniapp_bootstrap(request: web.Request) -> web.Response:
     logger.info("Mini App bootstrap: запрос получен")
     try:
@@ -11015,6 +11134,11 @@ def create_app() -> web.Application:
     app.router.add_get("/miniapp/", handle_miniapp_index)
     app.router.add_get("/miniapp/app.css", handle_miniapp_css)
     app.router.add_get("/miniapp/app.js", handle_miniapp_js)
+    app.router.add_get("/adminapp", handle_adminapp_index)
+    app.router.add_get("/adminapp/", handle_adminapp_index)
+    app.router.add_get("/adminapp/admin.css", handle_adminapp_css)
+    app.router.add_get("/adminapp/admin.js", handle_adminapp_js)
+    app.router.add_post("/api/adminapp/dashboard", handle_adminapp_dashboard)
     app.router.add_post("/api/miniapp/bootstrap", handle_miniapp_bootstrap)
     app.router.add_post("/api/miniapp/stats", handle_miniapp_stats)
     app.router.add_post("/api/miniapp/monthly-history", handle_miniapp_monthly_history)
