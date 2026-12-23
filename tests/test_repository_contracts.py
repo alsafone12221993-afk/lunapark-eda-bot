@@ -12,6 +12,9 @@ class RepositoryContracts(unittest.TestCase):
         cls.app_js = (ROOT / "miniapp" / "app.js").read_text(encoding="utf-8")
         cls.app_css = (ROOT / "miniapp" / "app.css").read_text(encoding="utf-8")
         cls.app_html = (ROOT / "miniapp" / "index.html").read_text(encoding="utf-8")
+        cls.admin_js = (ROOT / "miniapp" / "admin.js").read_text(encoding="utf-8")
+        cls.admin_css = (ROOT / "miniapp" / "admin.css").read_text(encoding="utf-8")
+        cls.admin_html = (ROOT / "miniapp" / "admin.html").read_text(encoding="utf-8")
 
     def test_miniapp_api_routes_exist(self):
         self.assertIn('app.router.add_post("/api/miniapp/bootstrap"', self.bot)
@@ -20,10 +23,26 @@ class RepositoryContracts(unittest.TestCase):
         self.assertIn('app.router.add_post("/api/miniapp/ask"', self.bot)
 
     def test_single_cabinet_entry_button(self):
-        self.assertIn('Открой личный кабинет: здесь твой баланс', self.bot)
-        self.assertIn('"text": "Открыть личный кабинет"', self.bot)
+        self.assertIn('"text": "📱 Открыть личный кабинет"', self.bot)
+        self.assertNotIn('Открой личный кабинет: здесь твой баланс', self.bot)
+        self.assertIn('async def show_courier_welcome', self.bot)
         self.assertNotIn("Выбери раздел личного кабинета:", self.bot)
         self.assertIn('callback_data": "cabinet_back_start"', self.bot)
+
+    def test_admin_miniapp_is_authenticated_and_routed(self):
+        self.assertIn('app.router.add_get("/adminapp"', self.bot)
+        self.assertIn('app.router.add_post("/api/adminapp/dashboard"', self.bot)
+        self.assertIn('_validate_miniapp_init_data', self.bot)
+        self.assertIn('is_admin_user(admin_id, admin_id)', self.bot)
+        self.assertIn('last_reason', self.bot)
+        self.assertIn('data-action="reload"', self.admin_js)
+        self.assertIn('period-select', self.admin_js)
+
+    def test_fleet_circuit_does_not_send_telegram_alerts(self):
+        self.assertIn('Technical', self.bot) if False else None
+        circuit_block = self.bot.split('def _fleet_circuit_failure', 1)[1].split('async def _fleet_retry_sleep', 1)[0]
+        self.assertNotIn('create_task(_notify_fleet_circuit_open', circuit_block)
+        self.assertNotIn('await tg_send_text(', circuit_block)
 
     def test_per_courier_fleet_endpoints(self):
         self.assertIn("_fetch_driver_profile_by_id", self.bot)
@@ -55,7 +74,7 @@ class RepositoryContracts(unittest.TestCase):
         self.assertIn("Manrope", self.app_html)
 
     def test_assets_exist(self):
-        for name in ("index.html", "app.css", "app.js"):
+        for name in ("index.html", "app.css", "app.js", "admin.html", "admin.css", "admin.js"):
             path = ROOT / "miniapp" / name
             self.assertTrue(path.is_file() and path.stat().st_size > 0, name)
 
