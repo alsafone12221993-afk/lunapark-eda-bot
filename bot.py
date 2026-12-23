@@ -39,6 +39,8 @@ WAZZUP_PUBLIC_URL = os.getenv("WAZZUP_PUBLIC_URL", "").strip().rstrip("/")
 WAZZUP_WEBHOOKS_API_URL = "https://api.wazzup24.com/v3/webhooks"
 AMOCRM_WEBHOOK_SECRET = os.getenv("AMOCRM_WEBHOOK_SECRET", "").strip()
 PORT = int(os.getenv("PORT", "8080"))
+MINI_APP_URL = os.getenv("MINI_APP_URL", "").strip().rstrip("/")
+MINI_APP_MAX_INIT_AGE_SEC = max(60, int(os.getenv("MINI_APP_MAX_INIT_AGE_SEC", "86400")))
 
 YANDEX_API_KEY = os.getenv("YANDEX_API_KEY", "").strip()
 YANDEX_FOLDER_ID = os.getenv("YANDEX_FOLDER_ID", "").strip()
@@ -982,26 +984,29 @@ def kb_edit_field_choice(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def kb_courier_cabinet(show_bonus: bool = True) -> dict[str, Any]:
+    rows: list[list[str | dict[str, Any]]] = []
+    # Web App keyboard button is only sent through the direct Telegram transport.
+    # In Wazzup mode the Telegram menu button remains the Mini App entry point.
+    if MINI_APP_URL and not WAZZUP_ENABLED:
+        rows.append([{"text": "📱 Личный кабинет", "web_app": {"url": MINI_APP_URL}}])
+
     if show_bonus:
-        rows: list[list[str | dict[str, Any]]] = [
+        rows.extend([
             ["📊 Моя статистика", "🎁 Бонус"],
             ["💰 Доход в парке", "⚖️ Корректировки"],
             ["💬 Чат курьеров", "🎒 Термокороб"],
             ["🤖 ИИ-помощник", "❓ Помощь"],
             ["📚 Как работать курьеру"],
-            ["🏆 Итоги 2026 в Лунапарк Еде"],
-            ["⬅️ В начало"],
-        ]
+        ])
     else:
-        rows = [
+        rows.extend([
             ["📊 Моя статистика", "💰 Доход в парке"],
             ["⚖️ Корректировки", "💬 Чат курьеров"],
             ["🎒 Термокороб"],
             ["🤖 ИИ-помощник", "❓ Помощь"],
             ["📚 Как работать курьеру"],
-            ["🏆 Итоги 2026 в Лунапарк Еде"],
-            ["⬅️ В начало"],
-        ]
+        ])
+    rows.append(["⬅️ В начало"])
     return _reply_kb(rows)
 
 
@@ -5659,183 +5664,6 @@ def _build_income_text(inc: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-async def _get_courier_supply_hours(
-    session: aiohttp.ClientSession,
-    park: dict[str, str],
-    driver_id: str,
-    period_from: datetime,
-    period_to: datetime,
-) -> int:
-    # Fleet API ограничивает один запрос периодом не более 32 дней.
-    # Разбиваем год на интервалы по 31 дню и суммируем длительность.
-    url = f"{FLEET_API_URL}/v2/parks/contractors/supply-hours"
-    http_session = await _get_fleet_http_session(session)
-    total_seconds = 0
-    chunk_from = period_from
-    while chunk_from < period_to:
-        chunk_to = min(chunk_from + timedelta(days=31), period_to)
-        params = {
-            "contractor_profile_id": driver_id,
-            "period_from": chunk_from.isoformat(timespec="seconds"),
-            "period_to": chunk_to.isoformat(timespec="seconds"),
-        }
-        async with FLEET_MISC_SEMAPHORE:
-            async with http_session.get(
-                url,
-                params=params,
-                headers=_yandex_headers(park),
-                timeout=aiohttp.ClientTimeout(total=45),
-            ) as resp:
-                body = await resp.text()
-                if resp.status != 200:
-                    raise RuntimeError(f"supply-hours HTTP {resp.status}: {body[:300]}")
-                data = json.loads(body)
-                total_seconds += max(0, int(data.get("supply_duration_seconds") or 0))
-        chunk_from = chunk_to
-    return total_seconds
-
-
-
-
-# Годовые итоги 2026: месячные страницы транзакций сохраняются отдельно.
-# При сбое API уже загруженные месяцы не теряются и повторно не скачиваются.
-YEAR_2026_CACHE_FILE = _data_file("year_2026_cache.json")
-_YEAR_2026_CACHE_LOCK = asyncio.Lock()
-_YEAR_2026_TASKS: dict[str, asyncio.Task] = {}
-_YEAR_2026_WAITERS: dict[str, set[str]] = defaultdict(set)
-
-
-def _load_year_2026_cache() -> dict[str, Any]:
-    raw = _read_json(YEAR_2026_CACHE_FILE, {})
-    return raw if isinstance(raw, dict) else {"months": {}, "summaries": {}}
-
-
-def _save_year_2026_cache(cache: dict[str, Any]) -> None:
-    _write_json(YEAR_2026_CACHE_FILE, cache)
-
-
-def _year_2026_summary_text(summary: dict[str, Any]) -> str:
-    seconds = max(0, int(summary.get("seconds") or 0))
-    hours = seconds // 3600
-    minutes = (seconds % 3600) // 60
-    days = seconds // 86400
-    return (
-        "🏆 ТВОИ ИТОГИ 2026 В ЛУНАПАРК ЕДЕ\n\n"
-        f"💰 Доход за год: {_fmt_rub(_safe_float(summary.get('total_income')))}\n"
-        f"⏱ Время на линии: {days} дн. {hours % 24} ч. {minutes} мин.\n"
-        f"🧾 Финансовых операций: {int(summary.get('tx_count') or 0)}\n\n"
-        "Спасибо, что был с нами в этом году! Пусть следующий будет ещё продуктивнее 💚"
-    )
-
-
-async def _build_year_2026_summary(chat_id: str, driver: dict[str, Any], park: dict[str, str]) -> None:
-    park_id = str(park["park_id"])
-    driver_id = str(driver["id"])
-    cache_key = f"{park_id}:{driver_id}"
-    year_start = datetime(2026, 1, 1, tzinfo=MSK_TZ)
-    year_end = min(datetime(2027, 1, 1, tzinfo=MSK_TZ), datetime.now(MSK_TZ))
-    cache = _load_year_2026_cache()
-    months = cache.setdefault("months", {}).setdefault(park_id, {})
-    try:
-        async with aiohttp.ClientSession() as session:
-            cursor = year_start
-            while cursor < year_end:
-                next_month = (cursor.replace(day=28) + timedelta(days=4)).replace(day=1)
-                chunk_end = min(next_month, year_end)
-                month_key = cursor.strftime("%Y-%m")
-                month_entry = months.get(month_key)
-                month_items = month_entry.get("items") if isinstance(month_entry, dict) else month_entry
-                month_updated = float(month_entry.get("updated_at") or 0) if isinstance(month_entry, dict) else 0.0
-                is_current_month = month_key == year_end.strftime("%Y-%m")
-                refresh_current_month = is_current_month and time.time() - month_updated >= 21600
-                if not isinstance(month_items, list) or refresh_current_month:
-                    transactions = await _fetch_park_transactions(
-                        session, park, cursor.astimezone(timezone.utc), chunk_end.astimezone(timezone.utc)
-                    )
-                    async with _YEAR_2026_CACHE_LOCK:
-                        latest = _load_year_2026_cache()
-                        latest_months = latest.setdefault("months", {}).setdefault(park_id, {})
-                        latest_months[month_key] = {"items": transactions, "updated_at": time.time()}
-                        _save_year_2026_cache(latest)
-                        cache = latest
-                        months = latest_months
-                    logger.info(
-                        "Итоги 2026: сохранён/обновлён месяц park=%s month=%s transactions=%s",
-                        park_id, month_key, len(transactions),
-                    )
-                cursor = chunk_end
-
-            total_income = 0.0
-            tx_count = 0
-            for month_entry in months.values():
-                txs = month_entry.get("items") if isinstance(month_entry, dict) else month_entry
-                if not isinstance(txs, list):
-                    continue
-                for tx in txs:
-                    if not isinstance(tx, dict) or str(tx.get("driver_profile_id") or "").strip() != driver_id:
-                        continue
-                    amount = _safe_float(tx.get("amount") if tx.get("amount") is not None else tx.get("value"))
-                    category = str(tx.get("category_name") or tx.get("category_id") or "")
-                    desc = str(tx.get("description") or tx.get("comment") or tx.get("reason") or "")
-                    dt = _parse_tx_dt(tx)
-                    if dt is None or dt.astimezone(MSK_TZ) < year_start or dt.astimezone(MSK_TZ) >= year_end:
-                        continue
-                    if amount and not _income_skip(category, desc, amount):
-                        total_income += amount
-                        tx_count += 1
-
-            seconds = await _get_courier_supply_hours(session, park, driver_id, year_start, year_end)
-            summary = {
-                "total_income": total_income,
-                "tx_count": tx_count,
-                "seconds": seconds,
-                "updated_at": time.time(),
-            }
-            async with _YEAR_2026_CACHE_LOCK:
-                latest = _load_year_2026_cache()
-                latest.setdefault("summaries", {})[cache_key] = summary
-                _save_year_2026_cache(latest)
-            logger.info(
-                "Итоги 2026 готовы: park=%s driver=%s months=%s tx=%s",
-                park_id, driver_id, len(months), tx_count,
-            )
-            await tg_send_text(chat_id, _year_2026_summary_text(summary), reply_markup=kb_courier_cabinet())
-    except asyncio.CancelledError:
-        raise
-    except Exception:
-        logger.exception("Фоновая сборка итогов 2026 не удалась: park=%s driver=%s", park_id, driver_id)
-        await tg_send_text(
-            chat_id,
-            "Не удалось завершить сборку итогов. Уже загруженные месяцы сохранены — нажми кнопку позже, продолжим с места остановки.",
-            reply_markup=kb_courier_cabinet(),
-        )
-    finally:
-        _YEAR_2026_TASKS.pop(cache_key, None)
-
-
-async def show_courier_2026_summary(chat_id: int | str, driver: dict[str, Any]) -> None:
-    park_id = str(driver["park_id"])
-    driver_id = str(driver["id"])
-    cache_key = f"{park_id}:{driver_id}"
-    cache = _load_year_2026_cache()
-    summary = (cache.get("summaries") or {}).get(cache_key)
-    # Готовый результат отдаём сразу; обновление можно выполнить отдельно по TTL.
-    if isinstance(summary, dict) and time.time() - float(summary.get("updated_at") or 0) < 21600:
-        await tg_send_text(chat_id, _year_2026_summary_text(summary), reply_markup=kb_courier_cabinet())
-        return
-
-    task = _YEAR_2026_TASKS.get(cache_key)
-    if task is None or task.done():
-        park = get_park_by_id(park_id)
-        task = asyncio.create_task(_build_year_2026_summary(str(chat_id), driver, park))
-        _YEAR_2026_TASKS[cache_key] = task
-    await tg_send_text(
-        chat_id,
-        "🏆 Готовлю твои итоги 2026.\n\nСобираю данные по месяцам и сохраняю каждый загруженный период. Это может занять некоторое время. Когда расчёт завершится, пришлю результат сюда. Если API прервёт загрузку, уже собранные месяцы сохранятся.",
-        reply_markup=kb_courier_cabinet(),
-    )
-
-
 async def show_courier_income(chat_id: int | str, driver: dict[str, Any]) -> None:
     # Кнопка «Доход в парке» показывает только баланс из профиля Fleet API.
     # Подробные периоды, заказы, заработок и расстояние доступны в «Моя статистика».
@@ -7049,12 +6877,6 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
             await show_courier_welcome(chat_id, driver)
         return
 
-    if norm_cmd in ("итоги 2026 в лунапарк еде", "итоги 2026", "мои итоги 2026"):
-        driver = await get_saved_profile_or_redirect(chat_id)
-        if driver:
-            await show_courier_2026_summary(chat_id, driver)
-        return
-
     if norm_cmd in ("моя статистика", "статистика"):
         driver = await get_saved_profile_or_redirect(chat_id)
         if driver:
@@ -7946,6 +7768,359 @@ async def polling_loop() -> None:
             await asyncio.sleep(3)
 
 
+
+MINI_APP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "miniapp")
+
+
+class MiniAppRequestError(Exception):
+    def __init__(self, status: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+def _validate_miniapp_init_data(raw_init_data: str) -> dict[str, Any]:
+    """Validates Telegram Web App initData using the bot token and Telegram's HMAC scheme."""
+    if not TELEGRAM_BOT_TOKEN:
+        raise MiniAppRequestError(503, "telegram_not_configured", "Бот временно недоступен.")
+
+    raw = str(raw_init_data or "").strip()
+    if not raw or len(raw) > 16384:
+        raise MiniAppRequestError(401, "invalid_init_data", "Не удалось подтвердить сессию Telegram.")
+
+    try:
+        pairs = urllib.parse.parse_qsl(raw, keep_blank_values=True, strict_parsing=True)
+    except ValueError:
+        raise MiniAppRequestError(401, "invalid_init_data", "Данные авторизации Telegram повреждены.")
+
+    fields: dict[str, str] = {}
+    for key, value in pairs:
+        if key in fields:
+            raise MiniAppRequestError(401, "invalid_init_data", "Данные авторизации Telegram некорректны.")
+        fields[key] = value
+
+    received_hash = fields.pop("hash", "")
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", received_hash):
+        raise MiniAppRequestError(401, "invalid_init_data", "Подпись Telegram отсутствует или некорректна.")
+
+    data_check_string = "\n".join(f"{key}={value}" for key, value in sorted(fields.items()))
+    secret_key = hmac.new(
+        b"WebAppData",
+        TELEGRAM_BOT_TOKEN.encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+    calculated_hash = hmac.new(
+        secret_key,
+        data_check_string.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+    if not hmac.compare_digest(calculated_hash, received_hash.lower()):
+        raise MiniAppRequestError(401, "invalid_init_data", "Не удалось подтвердить подлинность сессии Telegram.")
+
+    try:
+        auth_date = int(fields.get("auth_date") or "0")
+    except (TypeError, ValueError):
+        auth_date = 0
+
+    now_ts = int(time.time())
+    if auth_date <= 0 or auth_date > now_ts + 60 or now_ts - auth_date > MINI_APP_MAX_INIT_AGE_SEC:
+        raise MiniAppRequestError(401, "invalid_init_data", "Сессия Telegram устарела. Закрой приложение и открой его заново.")
+
+    try:
+        telegram_user = json.loads(fields.get("user") or "{}")
+    except (TypeError, ValueError):
+        telegram_user = {}
+
+    user_id = telegram_user.get("id") if isinstance(telegram_user, dict) else None
+    if not isinstance(user_id, (int, str)) or not str(user_id).isdigit():
+        raise MiniAppRequestError(401, "invalid_init_data", "В данных Telegram не найден пользователь.")
+
+    telegram_user["id"] = int(user_id)
+    return telegram_user
+
+
+async def _miniapp_context(request: web.Request) -> tuple[str, dict[str, Any], dict[str, Any], dict[str, Any], dict[str, str], aiohttp.ClientSession]:
+    try:
+        payload = await request.json()
+    except Exception:
+        raise MiniAppRequestError(400, "invalid_request", "Некорректный запрос приложения.")
+
+    if not isinstance(payload, dict):
+        raise MiniAppRequestError(400, "invalid_request", "Некорректный запрос приложения.")
+
+    telegram_user = _validate_miniapp_init_data(str(payload.get("init_data") or ""))
+    chat_id = str(int(telegram_user["id"]))
+    user_record = get_user_record(chat_id)
+
+    phone = normalize_phone(str(user_record.get("phone") or ""))
+    if not phone:
+        raise MiniAppRequestError(
+            409,
+            "profile_not_linked",
+            "Сначала открой в боте раздел «Уже курьер» и подтверди номер телефона из профиля Яндекс Про.",
+        )
+
+    bound_owner = get_phone_bound_owner(phone)
+    if bound_owner and str(bound_owner) != chat_id and not is_admin_user(chat_id, chat_id):
+        raise MiniAppRequestError(
+            403,
+            "profile_not_linked",
+            "Этот номер привязан к другому Telegram-аккаунту. Обратись в поддержку для проверки.",
+        )
+
+    session = await _get_fleet_http_session()
+    try:
+        profiles = await _find_all_profiles_by_phone(session, phone)
+    except Exception as exc:
+        logger.warning("Mini App: не удалось проверить профиль chat_id=%s: %s", chat_id, type(exc).__name__)
+        raise MiniAppRequestError(
+            503,
+            "fleet_unavailable",
+            "Сейчас не получилось связаться с базой парка. Попробуй обновить кабинет чуть позже.",
+        )
+
+    if not profiles:
+        raise MiniAppRequestError(
+            404,
+            "profile_not_found",
+            "Не удалось найти профиль по подтверждённому номеру. Проверь номер в Яндекс Про или напиши в поддержку.",
+        )
+
+    saved_driver_id = str(user_record.get("driver_id") or "")
+    saved_park_id = str(user_record.get("park_id") or "")
+    driver = next(
+        (item for item in profiles if saved_driver_id and str(item.get("id") or "") == saved_driver_id),
+        None,
+    )
+    if driver is None and saved_park_id:
+        driver = next((item for item in profiles if str(item.get("park_id") or "") == saved_park_id), None)
+    if driver is None:
+        driver = profiles[0]
+
+    save_user_session(
+        chat_id,
+        phone=phone,
+        park_id=str(driver.get("park_id") or ""),
+        driver_id=str(driver.get("id") or ""),
+        username=str(telegram_user.get("username") or ""),
+        full_name=" ".join(
+            part for part in (
+                str(telegram_user.get("first_name") or ""),
+                str(telegram_user.get("last_name") or ""),
+            ) if part
+        ),
+    )
+    park = get_park_by_id(str(driver["park_id"]))
+    return chat_id, telegram_user, user_record, driver, park, session
+
+
+def _miniapp_error_response(exc: MiniAppRequestError) -> web.Response:
+    return web.json_response(
+        {"ok": False, "error": exc.code, "message": exc.message},
+        status=exc.status,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def handle_miniapp_index(request: web.Request) -> web.Response:
+    del request
+    path = os.path.join(MINI_APP_DIR, "index.html")
+    if not os.path.isfile(path):
+        return web.Response(text="Mini App assets are missing", status=404)
+    return web.FileResponse(path, headers={"Cache-Control": "no-cache"})
+
+
+async def handle_miniapp_css(request: web.Request) -> web.Response:
+    del request
+    path = os.path.join(MINI_APP_DIR, "app.css")
+    if not os.path.isfile(path):
+        return web.Response(text="Mini App stylesheet is missing", status=404)
+    return web.FileResponse(path, headers={"Cache-Control": "public, max-age=300"})
+
+
+async def handle_miniapp_js(request: web.Request) -> web.Response:
+    del request
+    path = os.path.join(MINI_APP_DIR, "app.js")
+    if not os.path.isfile(path):
+        return web.Response(text="Mini App script is missing", status=404)
+    return web.FileResponse(path, headers={"Cache-Control": "public, max-age=300"})
+
+
+async def handle_miniapp_bootstrap(request: web.Request) -> web.Response:
+    try:
+        chat_id, telegram_user, user_record, driver, park, session = await _miniapp_context(request)
+        del telegram_user, user_record
+
+        income_result, stats_result = await asyncio.gather(
+            _get_driver_income(session, park, str(driver["id"]), force_refresh=False),
+            _get_driver_orders_stats(
+                session,
+                park,
+                str(driver["id"]),
+                goal_start_dt=get_goal_start_dt(chat_id),
+                force_refresh=False,
+            ),
+            return_exceptions=True,
+        )
+
+        warnings: list[str] = []
+        if isinstance(income_result, BaseException):
+            logger.warning(
+                "Mini App: доход временно недоступен для driver=%s: %s",
+                driver.get("id"), type(income_result).__name__,
+            )
+            income: dict[str, Any] = {}
+            warnings.append("income_unavailable")
+        else:
+            income = income_result if isinstance(income_result, dict) else {}
+
+        if isinstance(stats_result, BaseException):
+            logger.warning(
+                "Mini App: статистика временно недоступна для driver=%s: %s",
+                driver.get("id"), type(stats_result).__name__,
+            )
+            stats: dict[str, Any] = {}
+            warnings.append("stats_unavailable")
+        else:
+            stats = stats_result if isinstance(stats_result, dict) else {}
+            if not stats.get("ok"):
+                warnings.append("stats_unavailable")
+
+        raw_periods = stats.get("periods") if isinstance(stats.get("periods"), dict) else {}
+        periods: dict[str, dict[str, Any]] = {}
+        for key in ("day", "week", "month"):
+            item = raw_periods.get(key) if isinstance(raw_periods.get(key), dict) else {}
+            periods[key] = {
+                "orders": int(item.get("orders") or 0) if stats.get("ok") else None,
+                "earned": round(_safe_float(item.get("earned")), 2) if stats.get("ok") else None,
+                "km": round(_safe_float(item.get("km")), 1) if stats.get("ok") else None,
+                "km_missing": int(item.get("km_missing") or 0) if stats.get("ok") else None,
+                "km_est": int(item.get("km_est") or 0) if stats.get("ok") else None,
+            }
+
+        latest_user_record = get_user_record(chat_id)
+        done_goal = int(stats.get("completed_goal") or 0)
+        done_7d = int(stats.get("completed_7d") or 0)
+        bonus_visible = bool(
+            stats.get("ok")
+            and not latest_user_record.get("bonus_completed")
+            and done_goal < GOAL_HIDE_AFTER_ORDERS
+            and done_7d < 10
+        )
+        bonus_start = get_goal_start_dt(chat_id)
+        bonus_end = bonus_start + timedelta(days=GOAL_DAYS)
+        now_utc = datetime.now(timezone.utc)
+        days_left = max(0, int((bonus_end - now_utc).total_seconds() // 86400) + 1)
+        left_orders = max(0, GOAL_ORDERS - done_goal)
+        if now_utc <= bonus_end:
+            bonus_status = (
+                f"Осталось выполнить {left_orders} заказов за {GOAL_DAYS} дней "
+                f"до бонуса +{_fmt_rub(GOAL_BONUS)}. Дней осталось: {days_left}."
+            )
+        else:
+            bonus_status = "Срок выполнения цели завершён."
+
+        work_status_raw = str(driver.get("work_status") or "").strip()
+        work_status_map = {
+            "working": "Работает",
+            "not_working": "Не на линии",
+            "fired": "Профиль закрыт",
+            "blocked": "Заблокирован",
+            "unknown": "Не указан",
+        }
+        digits = re.sub(r"\\D", "", str(driver.get("phone") or latest_user_record.get("phone") or ""))
+        phone_masked = ("••• •• •• " + digits[-4:]) if len(digits) >= 4 else "Не указан"
+        profile_name = str(driver.get("full_name") or "Курьер").strip()
+
+        payload = {
+            "ok": True,
+            "profile": {
+                "name": profile_name,
+                "first_name": _short_first_name(profile_name),
+                "park_name": str(driver.get("park_name") or "Лунапарк"),
+                "city": str(driver.get("city") or "—"),
+                "vehicle": str(driver.get("category") or driver.get("transport_hint") or "—"),
+                "status": work_status_map.get(work_status_raw.lower(), work_status_raw or "Не указан"),
+                "phone_masked": phone_masked,
+                "balance": round(_safe_float(driver.get("balance")), 2),
+            },
+            "income": {
+                "today": round(_safe_float(income.get("today")), 2) if income else None,
+                "week": round(_safe_float(income.get("week")), 2) if income else None,
+                "prev_week": round(_safe_float(income.get("prev_week")), 2) if income else None,
+                "month": round(_safe_float(income.get("month")), 2) if income else None,
+                "stale": bool(income.get("stale")),
+            },
+            "stats": {
+                "ok": bool(stats.get("ok")),
+                "periods": periods,
+                "completed_7d": stats.get("completed_7d") if stats.get("ok") else None,
+                "completed_goal": stats.get("completed_goal") if stats.get("ok") else None,
+            },
+            "bonus": {
+                "visible": bonus_visible,
+                "goal_orders": GOAL_ORDERS,
+                "goal_days": GOAL_DAYS,
+                "reward": GOAL_BONUS,
+                "done": done_goal if stats.get("ok") else None,
+                "left": left_orders if stats.get("ok") else None,
+                "days_left": days_left,
+                "status_text": bonus_status,
+            },
+            "links": {
+                "support": SUPPORT_CHAT_URL,
+                "courier_chat": LUNAPARK_CHAT_URL,
+                "thermobox": THERMOBOX_URL,
+                "connect": CONNECT_PROFILE_URL,
+                "support_phone_raw": re.sub(r"\\D", "", SUPPORT_PHONE_DISPLAY),
+            },
+            "data_stale": bool(income.get("stale")),
+            "warnings": warnings,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        return web.json_response(payload, headers={"Cache-Control": "no-store"})
+    except MiniAppRequestError as exc:
+        return _miniapp_error_response(exc)
+    except Exception:
+        logger.exception("Mini App bootstrap: непредвиденная ошибка")
+        return web.json_response(
+            {
+                "ok": False,
+                "error": "temporarily_unavailable",
+                "message": "Не удалось загрузить кабинет. Попробуй обновить приложение чуть позже.",
+            },
+            status=503,
+            headers={"Cache-Control": "no-store"},
+        )
+
+
+async def handle_miniapp_adjustments(request: web.Request) -> web.Response:
+    try:
+        _chat_id, _telegram_user, _user_record, driver, park, session = await _miniapp_context(request)
+        items = await _get_driver_adjustments_list(
+            session, park, str(driver["id"]), force_refresh=False
+        )
+        return web.json_response(
+            {"ok": True, "items": items},
+            headers={"Cache-Control": "no-store"},
+        )
+    except MiniAppRequestError as exc:
+        return _miniapp_error_response(exc)
+    except Exception:
+        logger.exception("Mini App adjustments: непредвиденная ошибка")
+        return web.json_response(
+            {
+                "ok": False,
+                "error": "temporarily_unavailable",
+                "message": "Не удалось загрузить корректировки. Попробуй ещё раз позже.",
+            },
+            status=503,
+            headers={"Cache-Control": "no-store"},
+        )
+
+
 async def handle_health(request: web.Request) -> web.Response:
     return web.json_response({"status": "ok"})
 
@@ -8017,6 +8192,31 @@ async def on_startup(app: web.Application) -> None:
     app["ephemeral_worker"] = asyncio.create_task(ephemeral_cleaner_worker())
     app["demand_worker"] = asyncio.create_task(demand_monitor_worker())
     app["fleet_metrics_worker"] = asyncio.create_task(fleet_metrics_worker())
+
+    if MINI_APP_URL and TELEGRAM_BOT_TOKEN:
+        if MINI_APP_URL.startswith("https://"):
+            try:
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session:
+                    menu_result = await tg_api(
+                        session,
+                        "setChatMenuButton",
+                        {
+                            "menu_button": {
+                                "type": "web_app",
+                                "text": "Личный кабинет",
+                                "web_app": {"url": MINI_APP_URL},
+                            }
+                        },
+                    )
+                if menu_result.get("ok"):
+                    logger.info("Telegram Mini App: кнопка меню настроена (%s)", MINI_APP_URL)
+                else:
+                    logger.warning("Telegram Mini App: setChatMenuButton отклонён: %s", menu_result.get("description"))
+            except Exception as exc:
+                logger.warning("Telegram Mini App: не удалось настроить кнопку меню: %s", type(exc).__name__)
+        else:
+            logger.error("MINI_APP_URL должен начинаться с https://; кнопка Mini App не настроена")
+
     if WAZZUP_ENABLED:
         if not WAZZUP_API_KEY or not WAZZUP_CHANNEL_ID:
             raise RuntimeError("WAZZUP_ENABLED=1, но не заданы WAZZUP_API_KEY и/или WAZZUP_CHANNEL_ID")
@@ -8071,6 +8271,12 @@ async def on_cleanup(app: web.Application) -> None:
 def create_app() -> web.Application:
     app = web.Application()
     app.router.add_get("/", handle_health)
+    app.router.add_get("/miniapp", handle_miniapp_index)
+    app.router.add_get("/miniapp/", handle_miniapp_index)
+    app.router.add_get("/miniapp/app.css", handle_miniapp_css)
+    app.router.add_get("/miniapp/app.js", handle_miniapp_js)
+    app.router.add_post("/api/miniapp/bootstrap", handle_miniapp_bootstrap)
+    app.router.add_post("/api/miniapp/adjustments", handle_miniapp_adjustments)
     app.router.add_get("/health", handle_health)
     app.router.add_post("/", handle_amocrm_webhook)
     app.router.add_post("/webhook/telegram", handle_tg_webhook)
