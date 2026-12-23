@@ -55,12 +55,19 @@
     }
   ];
 
+  function applyDarkTheme() {
+    document.body.dataset.theme = "dark";
+    if (tg) {
+      try { tg.setHeaderColor("#070707"); } catch (_) {}
+      try { tg.setBackgroundColor("#070707"); } catch (_) {}
+    }
+  }
+
   if (tg) {
     tg.ready();
     tg.expand();
-    try { tg.setHeaderColor("#0b1628"); } catch (_) {}
-    try { tg.setBackgroundColor("#0b1628"); } catch (_) {}
   }
+  applyDarkTheme();
 
   function escapeHtml(value) {
     return String(value === null || value === undefined ? "" : value)
@@ -218,7 +225,7 @@
 
   function renderTopbar() {
     return '<div class="topbar"><div class="brand"><div class="brand-mark">Л</div><div>' +
-      '<div class="brand-eyebrow">ЛУНАПАРК</div><div class="brand-subtitle">Кабинет курьера</div></div></div>' +
+      '<div class="brand-eyebrow">LUNAPARK</div><div class="brand-subtitle">Кабинет курьера</div></div></div>' +
       '<button class="icon-button" data-action="refresh" aria-label="Обновить">↻</button></div>';
   }
 
@@ -542,12 +549,8 @@
   });
 
   if (tg && tg.onEvent) {
-    tg.onEvent("themeChanged", function () {
-      const theme = tg.colorScheme === "light" ? "light" : "dark";
-      document.body.dataset.theme = theme;
-      try { tg.setHeaderColor(theme === "light" ? "#f3f6f9" : "#0b1628"); } catch (_) {}
-    });
+    tg.onEvent("themeChanged", applyDarkTheme);
   }
-  document.body.dataset.theme = tg && tg.colorScheme === "light" ? "light" : "dark";
+  applyDarkTheme();
   loadDashboard();
 })();
