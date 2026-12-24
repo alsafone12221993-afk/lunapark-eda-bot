@@ -34,6 +34,7 @@ from fleet.sync_queue import refresh_roster, claim_sync_job, finish_sync_job
 from fleet.postgres_lifecycle import initialize_postgres_cache, close_postgres_cache
 from fleet.postgres_couriers import persist_courier_snapshot, merge_order_distances, hydrate_courier_cache, persist_monthly_summaries
 from fleet.sync_worker import fleet_courier_sync_worker as run_fleet_courier_sync_worker
+from fleet.sync_courier import sync_one_registered_courier
 from fleet.postgres_ledgers import (
     persist_courier_orders,
     persist_courier_transactions,
@@ -9748,129 +9749,28 @@ async def wazzup_register_webhook() -> None:
 
 
 async def _sync_one_registered_courier(job: dict[str, Any]) -> dict[str, Any]:
-    park_id = str(job.get("park_id") or "")
-    driver_id = str(job.get("driver_id") or "")
-    phone = normalize_phone(str(job.get("phone") or ""))
-    telegram_id = str(job.get("telegram_id") or "")
-    if not all((park_id, driver_id, phone)):
-        raise RuntimeError("sync roster entry is missing park_id, driver_id or verified phone")
-
-    park = get_park_by_id(park_id)
-    session = await _get_fleet_http_session()
-    driver = await asyncio.wait_for(
-        _fetch_driver_profile_by_id(session, park, driver_id, phone),
-        timeout=18,
+    return await sync_one_registered_courier(
+        job,
+        normalize_phone=normalize_phone,
+        get_park_by_id=get_park_by_id,
+        get_http_session=_get_fleet_http_session,
+        fetch_driver_profile=_fetch_driver_profile_by_id,
+        profile_cache=MINIAPP_DRIVER_PROFILE_CACHE,
+        get_pool=lambda: _POSTGRES_POOL,
+        save_local_cache=_save_fleet_response_cache,
+        hydrate_cache=_hydrate_courier_cache_from_postgres,
+        get_driver_income=_get_driver_income,
+        get_driver_orders_stats=_get_driver_orders_stats,
+        get_goal_start_dt=get_goal_start_dt,
+        goal_days=GOAL_DAYS,
+        store_monthly_summaries=_store_monthly_courier_summaries,
+        parse_iso=_fleet_parse_iso,
+        persist_snapshot=_persist_courier_snapshot_to_postgres,
+        sync_state_cache=FLEET_SYNC_STATE_CACHE,
+        transactions_cache=DRIVER_TRANSACTIONS_CACHE,
+        month_orders_cache=DRIVER_MONTH_ORDERS_CACHE,
+        logger=logger,
     )
-    if not driver:
-        raise RuntimeError("verified driver profile was not returned by Fleet API")
-
-    profile_cache_key = f"{park_id}:{driver_id}"
-    MINIAPP_DRIVER_PROFILE_CACHE[profile_cache_key] = {
-        "ts": time.time(),
-        "data": driver,
-    }
-    if _POSTGRES_POOL is None:
-        _save_fleet_response_cache()
-    await _hydrate_courier_cache_from_postgres(park, driver_id)
-
-    income_task = asyncio.create_task(
-        _get_driver_income(session, park, driver_id, force_refresh=True)
-    )
-    stats_task = asyncio.create_task(
-        _get_driver_orders_stats(
-            session,
-            park,
-            driver_id,
-            goal_start_dt=get_goal_start_dt(telegram_id) if telegram_id else datetime.now(timezone.utc) - timedelta(days=GOAL_DAYS),
-            force_refresh=True,
-        )
-    )
-    done, pending = await asyncio.wait({income_task, stats_task}, timeout=85)
-    for task in pending:
-        task.cancel()
-    if pending:
-        await asyncio.gather(*pending, return_exceptions=True)
-
-    def _completed_task_result(task: asyncio.Task) -> Any:
-        if task not in done:
-            return None
-        try:
-            return task.result()
-        except BaseException:
-            return None
-
-    income_result = _completed_task_result(income_task)
-    stats_result = _completed_task_result(stats_task)
-
-    income = income_result if isinstance(income_result, dict) else {}
-    stats = stats_result if isinstance(stats_result, dict) else {}
-    income_available = bool(income)
-    stats_available = bool(stats.get("ok"))
-    income_ok = income_available and not bool(income.get("stale"))
-    stats_ok = stats_available and not bool(stats.get("stale"))
-
-    if not income_available and not stats_available:
-        reasons = []
-        if income_task not in done:
-            reasons.append("income_timeout")
-        elif income_task.exception():
-            reasons.append(type(income_task.exception()).__name__)
-        if stats_task not in done:
-            reasons.append("orders_timeout")
-        elif stats_task.exception():
-            reasons.append(type(stats_task.exception()).__name__)
-        raise RuntimeError("both courier data sources failed: " + ",".join(reasons or ["empty_response"]))
-
-    if not income_ok and not stats_ok:
-        raise RuntimeError("no fresh Fleet snapshot available; saved stale data will remain visible")
-
-    if stats.get("monthly") or income.get("monthly_totals"):
-        _store_monthly_courier_summaries(park, driver, stats, income)
-
-    if _POSTGRES_POOL is not None:
-        await _POSTGRES_POOL.execute(
-            """
-            UPDATE fleet_courier_sync_state
-            SET last_orders_sync_at = CASE WHEN $3 THEN NOW() ELSE last_orders_sync_at END,
-                last_transactions_sync_at = CASE WHEN $4 THEN NOW() ELSE last_transactions_sync_at END,
-                updated_at = NOW()
-            WHERE park_id=$1 AND driver_id=$2
-            """,
-            park_id, driver_id, stats_ok, income_ok,
-        )
-
-    last_seen_at = _fleet_parse_iso(job.get("last_seen_at"))
-    await _persist_courier_snapshot_to_postgres(
-        park, driver, telegram_id=telegram_id, last_seen_at=last_seen_at
-    )
-
-    if _POSTGRES_POOL is not None:
-        await _POSTGRES_POOL.execute(
-            """
-            UPDATE fleet_courier_sync_state
-            SET work_status=$3, updated_at=NOW()
-            WHERE park_id=$1 AND driver_id=$2
-            """,
-            park_id, driver_id, str(driver.get("work_status") or ""),
-        )
-    else:
-        cache_key = str(job.get("_cache_key") or f"{park_id}:{driver_id}")
-        local_state = FLEET_SYNC_STATE_CACHE.setdefault(cache_key, dict(job))
-        local_state["work_status"] = str(driver.get("work_status") or "")
-        FLEET_SYNC_STATE_CACHE[cache_key] = local_state
-
-    return {
-        "driver_id": driver_id,
-        "income_ok": income_ok,
-        "orders_ok": stats_ok,
-        "transactions": len((DRIVER_TRANSACTIONS_CACHE.get(f"{park_id}:{driver_id}") or {}).get("items") or []),
-        "orders": sum(
-            len(item.get("items") or [])
-            for key, item in DRIVER_MONTH_ORDERS_CACHE.items()
-            if key.startswith(f"{park_id}:{driver_id}:") and isinstance(item, dict)
-        ),
-    }
-
 
 async def fleet_courier_sync_worker(worker_number: int) -> None:
     await run_fleet_courier_sync_worker(
