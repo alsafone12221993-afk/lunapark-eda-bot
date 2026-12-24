@@ -23,7 +23,7 @@ from fleet.reliability import FleetCircuitBreaker
 from fleet.http import FleetHttpClient
 from fleet.limits import fleet_request_group, fleet_semaphore_for_path
 from fleet.client import post_fleet_with_retry
-from fleet.retry import fleet_retry_sleep
+from fleet.retry import FleetRequestPacer, fleet_retry_sleep
 from fleet.metrics import fleet_metrics_worker as run_fleet_metrics_worker
 from fleet.auth import yandex_headers
 from fleet.schema import FLEET_SCHEMA_DDL
@@ -625,6 +625,18 @@ FLEET_ORDERS_CONCURRENCY = max(1, min(6, int(os.getenv("FLEET_ORDERS_CONCURRENCY
 FLEET_TRANSACTIONS_CONCURRENCY = max(1, min(4, int(os.getenv("FLEET_TRANSACTIONS_CONCURRENCY", "1"))))
 FLEET_TRACK_CONCURRENCY = max(1, min(2, int(os.getenv("FLEET_TRACK_CONCURRENCY", "1"))))
 FLEET_MISC_CONCURRENCY = max(1, min(4, int(os.getenv("FLEET_MISC_CONCURRENCY", "1"))))
+# Yandex does not publish one universal numeric quota; start conservatively.
+FLEET_MIN_REQUEST_INTERVAL_SEC = max(
+    0.1, min(10.0, float(os.getenv("FLEET_MIN_REQUEST_INTERVAL_SEC", "0.75")))
+)
+FLEET_MAX_REQUEST_INTERVAL_SEC = max(
+    FLEET_MIN_REQUEST_INTERVAL_SEC,
+    min(60.0, float(os.getenv("FLEET_MAX_REQUEST_INTERVAL_SEC", "10")))
+)
+FLEET_REQUEST_PACER = FleetRequestPacer(
+    min_interval_sec=FLEET_MIN_REQUEST_INTERVAL_SEC,
+    max_interval_sec=FLEET_MAX_REQUEST_INTERVAL_SEC,
+)
 FLEET_ORDERS_SEMAPHORE = asyncio.Semaphore(FLEET_ORDERS_CONCURRENCY)
 FLEET_TRANSACTIONS_SEMAPHORE = asyncio.Semaphore(FLEET_TRANSACTIONS_CONCURRENCY)
 FLEET_TRACK_SEMAPHORE = asyncio.Semaphore(FLEET_TRACK_CONCURRENCY)
@@ -3949,6 +3961,13 @@ async def _fleet_retry_sleep(
     await fleet_retry_sleep(delay, attempt, respect_retry_after)
 
 
+async def _fleet_rate_limit_feedback(retry_after_sec: float) -> None:
+    if retry_after_sec and retry_after_sec > 0:
+        await FLEET_REQUEST_PACER.on_rate_limit(retry_after_sec)
+    else:
+        await FLEET_REQUEST_PACER.on_success()
+
+
 async def _post_fleet_with_retry(
     session: aiohttp.ClientSession,
     park: dict[str, str],
@@ -3977,6 +3996,8 @@ async def _post_fleet_with_retry(
         headers_factory=_yandex_headers,
         recover_http_session=_recover_fleet_http_session,
         logger=logger,
+        rate_limit_wait=FLEET_REQUEST_PACER.wait_turn,
+        rate_limit_feedback=_fleet_rate_limit_feedback,
     )
 
 async def _fetch_drivers_page(
