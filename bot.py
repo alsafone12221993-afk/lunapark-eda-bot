@@ -2047,11 +2047,9 @@ def kb_start_menu(is_admin: bool = False) -> dict[str, Any]:
         ["❓ Помощь"],
     ]
     if is_admin:
-        admin_url = _admin_miniapp_url()
-        if admin_url:
-            rows.append([{"text": "🛠 Админ-панель", "web_app": {"url": admin_url}}])
-        else:
-            rows.append(["🛠 Админка"])
+        # Admin panel is launched through the per-chat menu button. This avoids
+        # relying on launch modes that may not provide signed initData.
+        rows.append(["🛠 Админка"])
     return _reply_kb(rows)
 
 
@@ -8445,16 +8443,39 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
         clear_user_state(chat_id)
         admin_url = _admin_miniapp_url()
         if admin_url:
-            await tg_send_text(
-                chat_id,
-                "🛠 <b>Админ-панель ЛунапаркЕда</b>\n\n"
-                "Открой панель, чтобы посмотреть сводку, состояние Fleet API и синхронизации.",
-                reply_markup={"inline_keyboard": [[{
-                    "text": "📊 Открыть админ-панель",
-                    "web_app": {"url": admin_url},
-                }]]},
-                parse_mode="HTML",
-            )
+            try:
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session:
+                    menu_result = await tg_api(
+                        session,
+                        "setChatMenuButton",
+                        {
+                            "chat_id": int(chat_id),
+                            "menu_button": {
+                                "type": "web_app",
+                                "text": "Админ-панель",
+                                "web_app": {"url": admin_url},
+                            },
+                        },
+                    )
+                if not menu_result.get("ok"):
+                    logger.warning(
+                        "Не удалось включить меню админ-панели для chat_id=%s: %s",
+                        chat_id, menu_result.get("description") or "unknown error",
+                    )
+                    await tg_send_text(
+                        chat_id,
+                        "Не удалось включить кнопку админ-панели. Попробуй ещё раз позже.",
+                    )
+                else:
+                    await tg_send_text(
+                        chat_id,
+                        "🛠 <b>Админ-панель ЛунапаркЕда</b>\n\n"
+                        "Кнопка «Админ-панель» появилась внизу чата. Открой панель через неё.",
+                        parse_mode="HTML",
+                    )
+            except Exception:
+                logger.exception("Ошибка настройки меню админ-панели для chat_id=%s", chat_id)
+                await tg_send_text(chat_id, "Не удалось настроить кнопку админ-панели. Попробуй ещё раз позже.")
         else:
             await tg_send_text(chat_id, "🛠 Админка", reply_markup=kb_admin_menu(is_super))
         return
