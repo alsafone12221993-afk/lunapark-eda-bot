@@ -150,6 +150,23 @@ class RepositoryContracts(unittest.TestCase):
         self.assertIn("return transaction_cache_item_key(tx)", self.bot)
         self.assertIn("    transaction_cache_item_key,", self.bot)
 
+
+    def test_fleet_postgres_schema_is_extracted_and_wired(self):
+        schema_path = ROOT / "fleet" / "schema.py"
+        self.assertTrue(schema_path.is_file())
+        schema = schema_path.read_text(encoding="utf-8")
+        for table in (
+            "fleet_couriers",
+            "fleet_courier_orders",
+            "fleet_courier_transactions",
+            "fleet_courier_monthly_summaries",
+            "fleet_courier_sync_state",
+            "fleet_schema_migrations",
+        ):
+            self.assertIn(table, schema)
+        self.assertIn("FLEET_RELIABILITY_DDL = FLEET_SCHEMA_DDL", self.bot)
+        self.assertIn("from fleet.schema import FLEET_SCHEMA_DDL", self.bot)
+
     def test_per_courier_fleet_endpoints(self):
         self.assertIn("_fetch_driver_profile_by_id", self.bot)
         self.assertIn("/v2/parks/driver-profiles/transactions/list", self.bot)
