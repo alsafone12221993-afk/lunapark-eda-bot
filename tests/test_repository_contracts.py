@@ -186,7 +186,7 @@ class RepositoryContracts(unittest.TestCase):
         store = store_path.read_text(encoding="utf-8")
         self.assertIn("async def persist_fleet_cache(", store)
         self.assertIn("INSERT INTO bot_state", store)
-        self.assertIn("pool=\_POSTGRES_POOL", self.bot.replace(" ", ""))
+        self.assertIn("pool=_POSTGRES_POOL,", self.bot)
         self.assertIn("from fleet.postgres_store import persist_fleet_cache", self.bot)
 
     def test_fleet_postgres_workers_are_extracted_and_wired(self):
