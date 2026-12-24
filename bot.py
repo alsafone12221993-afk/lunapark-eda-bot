@@ -636,6 +636,9 @@ FLEET_REQUEST_METRICS: dict[str, dict[str, int]] = defaultdict(
 )
 FLEET_METRICS_LOCK = asyncio.Lock()
 
+# Shared Fleet HTTP session lifecycle is owned by the HTTP client module.
+_FLEET_HTTP_CLIENT = FleetHttpClient(logger=logging.getLogger(__name__))
+
 # Circuit breaker state is owned by the Fleet reliability module.
 FLEET_CIRCUIT_FAILURE_THRESHOLD = max(3, int(os.getenv("FLEET_CIRCUIT_FAILURE_THRESHOLD", "5")))
 FLEET_CIRCUIT_COOLDOWN_SEC = max(15, int(os.getenv("FLEET_CIRCUIT_COOLDOWN_SEC", "45")))
