@@ -3986,6 +3986,16 @@ async def _get_driver_orders_stats(
     force_refresh: bool = False,
 ) -> dict[str, Any]:
     cache_key = f"{park['park_id']}:{driver_id}"
+    # PostgreSQL/JSON snapshot is the first source for an already-known courier.
+    # Hydration only fills missing in-memory entries; fresh cached data is then
+    # aggregated without waiting for Fleet API on the first button press.
+    try:
+        await _hydrate_courier_cache_from_postgres(park, driver_id)
+    except Exception as exc:
+        logger.warning(
+            "Fleet cache hydration failed before orders stats: driver=%s error=%s",
+            driver_id, type(exc).__name__,
+        )
     async with _STATS_LOCKS[cache_key]:
         now_mono = time.monotonic()
         cached = DRIVER_STATS_CACHE.get(cache_key)
@@ -6213,6 +6223,16 @@ async def _get_driver_income(
     force_refresh: bool = False,
 ) -> dict[str, Any]:
     cache_key = f"{park['park_id']}:{driver_id}"
+    # Restore persisted transactions before deciding whether a Fleet API call
+    # is needed. This makes the first income/statistics view cache-first after
+    # process restarts as well as during normal operation.
+    try:
+        await _hydrate_courier_cache_from_postgres(park, driver_id)
+    except Exception as exc:
+        logger.warning(
+            "Fleet cache hydration failed before income: driver=%s error=%s",
+            driver_id, type(exc).__name__,
+        )
     async with _INCOME_LOCKS[cache_key]:
         cached = INCOME_CACHE.get(cache_key)
         now_mono = time.time()
