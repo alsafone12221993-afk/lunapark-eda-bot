@@ -114,6 +114,16 @@ class RepositoryContracts(unittest.TestCase):
         self.assertIn("await run_fleet_metrics_worker(", self.bot)
         self.assertIn("from fleet.metrics import fleet_metrics_worker as run_fleet_metrics_worker", self.bot)
 
+
+    def test_fleet_auth_headers_are_extracted_and_wired(self):
+        auth_path = ROOT / "fleet" / "auth.py"
+        self.assertTrue(auth_path.is_file())
+        auth = auth_path.read_text(encoding="utf-8")
+        for header in ("X-Park-ID", "X-Client-ID", "X-API-Key", "Content-Type", "Accept-Language"):
+            self.assertIn(header, auth)
+        self.assertIn("return yandex_headers(park)", self.bot)
+        self.assertIn("from fleet.auth import yandex_headers", self.bot)
+
     def test_per_courier_fleet_endpoints(self):
         self.assertIn("_fetch_driver_profile_by_id", self.bot)
         self.assertIn("/v2/parks/driver-profiles/transactions/list", self.bot)
