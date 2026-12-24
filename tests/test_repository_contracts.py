@@ -174,7 +174,7 @@ class RepositoryContracts(unittest.TestCase):
         workers = workers_path.read_text(encoding="utf-8")
         self.assertIn("async def postgres_cache_worker(", workers)
         self.assertIn("async def postgres_connection_worker(", workers)
-        self.assertIn("await pool.close()", workers)
+        self.assertIn("await asyncio.wait_for(pool.close(), timeout=5)", workers)
         self.assertIn("pool.terminate()", workers)
         self.assertIn("await refresh_roster(force=True)", workers)
         self.assertIn("await run_postgres_cache_worker(", self.bot)
