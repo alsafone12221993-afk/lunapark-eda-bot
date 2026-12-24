@@ -48,7 +48,7 @@ class FleetSyncQueueTests(unittest.IsolatedAsyncioTestCase):
             "park:driver": {
                 "park_id": "park",
                 "driver_id": "driver",
-                "last_seen_at": "2026-12-24T04:00:00+00:00",
+                "last_seen_at": datetime.now(timezone.utc).isoformat(),
                 "work_status": "",
                 "fail_count": 2,
             }
