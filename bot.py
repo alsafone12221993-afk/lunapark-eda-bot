@@ -27,6 +27,7 @@ from fleet.retry import fleet_retry_sleep
 from fleet.metrics import fleet_metrics_worker as run_fleet_metrics_worker
 from fleet.auth import yandex_headers
 from fleet.schema import FLEET_SCHEMA_DDL
+from fleet.postgres import diagnose_postgres_network
 from fleet.cache_utils import (
     fleet_cache_entry_timestamp,
     fleet_datetime_from_cache,
