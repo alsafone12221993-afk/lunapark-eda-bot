@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import socket
 import ssl
+import struct
 import urllib.parse
 
 import aiohttp
@@ -72,6 +73,53 @@ async def _probe_tls_endpoint(label: str, host: str, port: int, logger, timeout:
                 pass
 
 
+async def _probe_postgres_ssl(host: str, port: int, logger, timeout: float = 8.0) -> bool:
+    """Perform PostgreSQL SSLRequest + TLS handshake, without authenticating."""
+    writer = None
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port),
+            timeout=timeout,
+        )
+        # PostgreSQL SSLRequest: length=8, request code=80877103.
+        writer.write(struct.pack("!II", 8, 80877103))
+        await asyncio.wait_for(writer.drain(), timeout=timeout)
+        response = await asyncio.wait_for(reader.readexactly(1), timeout=timeout)
+        if response != b"S":
+            logger.warning(
+                "PostgreSQL диагностика: сервер не подтвердил SSL (response=%r); ожидался S",
+                response,
+            )
+            return False
+
+        await asyncio.wait_for(
+            writer.start_tls(
+                ssl.create_default_context(),
+                server_hostname=host,
+                ssl_handshake_timeout=timeout,
+            ),
+            timeout=timeout,
+        )
+        logger.info(
+            "PostgreSQL диагностика: SSL handshake OK host=%s port=%s",
+            host, port,
+        )
+        return True
+    except Exception as exc:
+        logger.warning(
+            "PostgreSQL диагностика: SSL handshake FAIL host=%s port=%s error=%s",
+            host, port, type(exc).__name__,
+        )
+        return False
+    finally:
+        if writer is not None:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+
 async def _log_outbound_ip(logger, timeout: float = 6.0) -> None:
     """Log the public egress IP returned by a simple HTTPS echo service."""
     try:
@@ -119,6 +167,11 @@ async def diagnose_postgres_network(database_url: str, logger) -> tuple[bool, st
         parsed = urllib.parse.urlsplit(database_url)
         host = parsed.hostname
         port = parsed.port or 5432
+        sslmode = urllib.parse.parse_qs(parsed.query).get("sslmode", [None])[0]
+        if sslmode:
+            logger.info("PostgreSQL диагностика: DATABASE_URL sslmode=%s", sslmode)
+        else:
+            logger.warning("PostgreSQL диагностика: sslmode отсутствует в параметрах DATABASE_URL")
         if not host:
             logger.error("PostgreSQL диагностика: в DATABASE_URL не удалось определить hostname")
             await _diagnose_external_egress(logger)
@@ -155,6 +208,7 @@ async def diagnose_postgres_network(database_url: str, logger) -> tuple[bool, st
             )
             del reader
             logger.info("PostgreSQL диагностика: TCP OK host=%s port=%s", host, port)
+            await _probe_postgres_ssl(host, port, logger)
             return True, "tcp_ok"
         except Exception as exc:
             logger.error(
