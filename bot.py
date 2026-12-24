@@ -10260,6 +10260,64 @@ async def handle_adminapp_dashboard(request: web.Request) -> web.Response:
         admin_id, payload = await _admin_miniapp_context(request)
         action = str(payload.get("action") or "dashboard").strip().lower()
 
+        if action == "orders":
+            report = await asyncio.wait_for(build_orders_admin_text(force_refresh=True), timeout=90)
+            return web.json_response({"ok": True, "text": report}, headers={"Cache-Control": "no-store"})
+
+        if action == "demand":
+            demand_stats, demand_errors = await asyncio.wait_for(
+                collect_price_demand_snapshot(
+                    min_hourly_earnings=500.0,
+                    required_share=0.70,
+                    period_minutes=60,
+                ),
+                timeout=120,
+            )
+            report = [
+                "📊 ПРОВЕРКА СПРОСА ПО ЧАСОВОМУ ЗАРАБОТКУ",
+                "Период: последний час · порог: 500 ₽ на курьера",
+                "Спрос: от 70% работающих курьеров зарабатывают от 500 ₽/час",
+                "",
+            ]
+            for city_name in ("Санкт-Петербург", "Москва"):
+                item = demand_stats.get(city_name, {})
+                working = int(item.get("working") or 0)
+                qualified = int(item.get("qualified") or 0)
+                share = float(item.get("share") or 0.0)
+                average = float(item.get("average") or 0.0)
+                total_earnings = float(item.get("total_earnings") or 0.0)
+                orders = int(item.get("orders") or 0)
+                missing = int(item.get("missing_price") or 0)
+                demand = bool(item.get("demand"))
+                report.append(f"{'🔥 СПРОС' if demand else '▫️ Порог не достигнут'} — {city_name}")
+                report.append(f"   Курьеров в расчёте: {working}")
+                report.append(f"   Заработали от 500 ₽: {qualified} ({share:.0%})")
+                report.append(f"   Средний заработок на курьера: {average:.0f} ₽/час")
+                report.append(f"   Общая сумма заказов: {total_earnings:.0f} ₽ · выполнено заказов: {orders}")
+                if missing:
+                    report.append(f"   ⚠️ Заказов без цены: {missing}")
+                if demand:
+                    sent = await notify_superadmin_about_demand(city_name, DEMAND_RATE_RUB_PER_HOUR)
+                    if sent:
+                        report.append("   Запрос на согласование рассылки отправлен.")
+                    else:
+                        recipients = len(find_users_by_city(city_name))
+                        report.append(
+                            "   Рассылка уже ожидает решения (повторный запрос не создан)."
+                            if recipients else
+                            "   Нет получателей с сохранённым городом — рассылка недоступна."
+                        )
+                report.append("")
+            if demand_errors:
+                report.extend(["⚠️ Ошибки при обращении к парку:"])
+                report.extend(f"• {err[:250]}" for err in demand_errors)
+            else:
+                report.append("✅ Данные Fleet API получены.")
+            return web.json_response(
+                {"ok": True, "text": "\\n".join(report)},
+                headers={"Cache-Control": "no-store"},
+            )
+
         if action == "users":
             rows = _user_activity_rows()
             users = []
