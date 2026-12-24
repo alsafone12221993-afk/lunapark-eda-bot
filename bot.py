@@ -4470,14 +4470,7 @@ def get_park_by_id(park_id: str) -> dict[str, str]:
 
 
 def _yandex_headers(park: dict[str, str]) -> dict[str, str]:
-    return {
-        "X-Park-ID": park["park_id"],
-        "X-Client-ID": park["client_id"],
-        "X-API-Key": park["api_key"],
-        "Content-Type": "application/json",
-        "Accept-Language": "ru",
-    }
-
+    return yandex_headers(park)
 
 def _fleet_circuit_is_open(group: str) -> tuple[bool, float]:
     return _FLEET_CIRCUIT_BREAKER.is_open(group)
