@@ -669,7 +669,8 @@ POSTGRES_RECONNECT_INTERVAL_SEC = max(15, int(os.getenv("POSTGRES_RECONNECT_INTE
 # Google Sheets is an optional durable ledger for courier profiles and orders.
 GOOGLE_SHEETS_ENABLED = os.getenv("GOOGLE_SHEETS_ENABLED", "0").strip().lower() in ("1", "true", "yes", "on")
 GOOGLE_SPREADSHEET_ID = os.getenv("GOOGLE_SPREADSHEET_ID", "").strip()
-GOOGLE_APPS_SCRIPT_URL = os.getenv("GOOGLE_APPS_SCRIPT_URL", "").strip()\nGOOGLE_APPS_SCRIPT_SECRET = os.getenv("GOOGLE_APPS_SCRIPT_SECRET", "").strip()
+GOOGLE_APPS_SCRIPT_URL = os.getenv("GOOGLE_APPS_SCRIPT_URL", "").strip()
+GOOGLE_APPS_SCRIPT_SECRET = os.getenv("GOOGLE_APPS_SCRIPT_SECRET", "").strip()
 GOOGLE_SHEETS_BATCH_SIZE = max(1, min(500, int(os.getenv("GOOGLE_SHEETS_BATCH_SIZE", "150"))))
 GOOGLE_SHEETS_FLUSH_INTERVAL_SEC = max(10, int(os.getenv("GOOGLE_SHEETS_FLUSH_INTERVAL_SEC", "30")))
 GOOGLE_SHEETS_HISTORY_INTERVAL_SEC = max(10, int(os.getenv("GOOGLE_SHEETS_HISTORY_INTERVAL_SEC", "20")))
