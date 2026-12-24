@@ -877,71 +877,17 @@ async def _migrate_legacy_fleet_cache_to_postgres() -> None:
 
 
 def _fleet_cache_entry_timestamp(item: Any) -> float:
-    if not isinstance(item, dict):
-        return 0.0
-    timestamps: list[float] = []
-    for field in (
-        "ts", "updated_at", "last_sync_at", "last_orders_sync_at",
-        "last_transactions_sync_at", "last_full_sync", "next_sync_at",
-    ):
-        value = item.get(field)
-        if isinstance(value, (int, float)):
-            timestamps.append(float(value))
-        elif value:
-            parsed = _fleet_parse_iso(value)
-            if parsed:
-                timestamps.append(parsed.timestamp())
-    return max(timestamps, default=0.0)
+    return fleet_cache_entry_timestamp(item)
 
 
 def _merge_fleet_cache_payloads(database_payload: Any, local_payload: Any) -> dict[str, Any]:
-    """Merge the local fallback snapshot into the database snapshot without discarding newer data."""
-    merged = dict(database_payload) if isinstance(database_payload, dict) else {}
-    if not isinstance(local_payload, dict):
-        return merged
-
-    for cache_name, local_value in local_payload.items():
-        database_value = merged.get(cache_name)
-        if not isinstance(local_value, dict):
-            if cache_name not in merged:
-                merged[cache_name] = local_value
-            continue
-
-        if cache_name == "orders" and "data" in local_value:
-            if (
-                not isinstance(database_value, dict)
-                or _fleet_cache_entry_timestamp(local_value) >= _fleet_cache_entry_timestamp(database_value)
-            ):
-                merged[cache_name] = local_value
-            continue
-
-        if isinstance(database_value, dict):
-            combined = dict(database_value)
-            for key, local_item in local_value.items():
-                database_item = combined.get(key)
-                if (
-                    key not in combined
-                    or _fleet_cache_entry_timestamp(local_item) >= _fleet_cache_entry_timestamp(database_item)
-                ):
-                    combined[key] = local_item
-            merged[cache_name] = combined
-        else:
-            merged[cache_name] = local_value
-
-    return merged
+    return merge_fleet_cache_payloads(database_payload, local_payload)
 
 
 def _fleet_datetime_from_cache(value: Any) -> datetime | None:
-    if isinstance(value, datetime):
-        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
-    if isinstance(value, (int, float)):
-        if value <= 0:
-            return None
-        try:
-            return datetime.fromtimestamp(float(value), tz=timezone.utc)
-        except (OverflowError, OSError, ValueError):
-            return None
-    return _fleet_parse_iso(value)
+    return fleet_datetime_from_cache(value)
+
+
 
 
 async def _sync_local_fleet_cache_to_postgres() -> None:
@@ -1159,13 +1105,7 @@ async def _persist_fleet_cache_to_postgres() -> bool:
 
 
 def _fleet_parse_iso(raw: Any) -> datetime | None:
-    if not raw:
-        return None
-    try:
-        value = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
-    except (TypeError, ValueError):
-        return None
+    return fleet_parse_iso(raw)
 
 
 def _linked_couriers_from_users() -> list[dict[str, Any]]:
