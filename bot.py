@@ -19,6 +19,7 @@ from typing import Any, Optional
 import aiohttp
 import asyncpg
 from aiohttp import web
+from fleet.reliability import FleetCircuitBreaker
 
 # ================= КОНФИГУРАЦИЯ =================
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -605,13 +606,20 @@ FLEET_REQUEST_METRICS: dict[str, dict[str, int]] = defaultdict(
 )
 FLEET_METRICS_LOCK = asyncio.Lock()
 
-# Circuit breaker protects Fleet API during outages and repeated rate limits.
+# Circuit breaker state is owned by the Fleet reliability module.
 FLEET_CIRCUIT_FAILURE_THRESHOLD = max(3, int(os.getenv("FLEET_CIRCUIT_FAILURE_THRESHOLD", "5")))
 FLEET_CIRCUIT_COOLDOWN_SEC = max(15, int(os.getenv("FLEET_CIRCUIT_COOLDOWN_SEC", "45")))
 FLEET_CIRCUIT_MAX_COOLDOWN_SEC = max(60, int(os.getenv("FLEET_CIRCUIT_MAX_COOLDOWN_SEC", "300")))
 FLEET_CIRCUIT_ALERT_COOLDOWN_SEC = max(300, int(os.getenv("FLEET_CIRCUIT_ALERT_COOLDOWN_SEC", "900")))
-FLEET_CIRCUIT_STATE: dict[str, dict[str, Any]] = {}
-FLEET_CIRCUIT_LAST_ALERT: dict[str, float] = {}
+_FLEET_CIRCUIT_BREAKER = FleetCircuitBreaker(
+    failure_threshold=FLEET_CIRCUIT_FAILURE_THRESHOLD,
+    cooldown_sec=FLEET_CIRCUIT_COOLDOWN_SEC,
+    max_cooldown_sec=FLEET_CIRCUIT_MAX_COOLDOWN_SEC,
+    alert_cooldown_sec=FLEET_CIRCUIT_ALERT_COOLDOWN_SEC,
+    logger=logging.getLogger(__name__),
+)
+FLEET_CIRCUIT_STATE = _FLEET_CIRCUIT_BREAKER.state
+FLEET_CIRCUIT_LAST_ALERT = _FLEET_CIRCUIT_BREAKER.last_alert
 
 # PostgreSQL хранит долговременный снимок Fleet-кэша. JSON-файл остаётся
 # резервной копией и механизмом миграции существующих данных.
@@ -4515,50 +4523,15 @@ def _yandex_headers(park: dict[str, str]) -> dict[str, str]:
 
 
 def _fleet_circuit_is_open(group: str) -> tuple[bool, float]:
-    state = FLEET_CIRCUIT_STATE.get(group) or {}
-    until = float(state.get("opened_until") or 0)
-    remaining = until - time.monotonic()
-    if remaining > 0:
-        return True, remaining
-    if until:
-        state["opened_until"] = 0.0
-        state["failures"] = 0
-        FLEET_CIRCUIT_STATE[group] = state
-    return False, 0.0
+    return _FLEET_CIRCUIT_BREAKER.is_open(group)
 
 
 def _fleet_circuit_success(group: str) -> None:
-    state = FLEET_CIRCUIT_STATE.setdefault(group, {})
-    state["failures"] = 0
-    state["open_count"] = 0
-    state["opened_until"] = 0.0
-    state["cooldown"] = FLEET_CIRCUIT_COOLDOWN_SEC
+    _FLEET_CIRCUIT_BREAKER.success(group)
 
 
 def _fleet_circuit_failure(group: str, reason: str) -> None:
-    state = FLEET_CIRCUIT_STATE.setdefault(group, {})
-    failures = int(state.get("failures") or 0) + 1
-    state["failures"] = failures
-    if failures < FLEET_CIRCUIT_FAILURE_THRESHOLD:
-        return
-    open_count = int(state.get("open_count") or 0) + 1
-    cooldown = min(
-        FLEET_CIRCUIT_MAX_COOLDOWN_SEC,
-        FLEET_CIRCUIT_COOLDOWN_SEC * (2 ** min(open_count - 1, 6)),
-    )
-    state["open_count"] = open_count
-    state["cooldown"] = cooldown
-    state["opened_until"] = time.monotonic() + cooldown
-    state["last_reason"] = reason
-    logger.error(
-        "Fleet circuit OPEN: group=%s cooldown_sec=%s failures=%s reason=%s",
-        group, cooldown, failures, reason,
-    )
-    now_wall = time.time()
-    if now_wall - FLEET_CIRCUIT_LAST_ALERT.get(group, 0.0) >= FLEET_CIRCUIT_ALERT_COOLDOWN_SEC:
-        FLEET_CIRCUIT_LAST_ALERT[group] = now_wall
-        # Технические уведомления не отправляем в личные сообщения.
-        # Состояние Circuit Breaker доступно администраторам в Mini App и логах.
+    _FLEET_CIRCUIT_BREAKER.failure(group, reason)
 
 
 async def _notify_fleet_circuit_open(group: str, cooldown: int, reason: str) -> None:
