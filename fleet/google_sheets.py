@@ -171,6 +171,7 @@ class GoogleSheetsStore:
 
         info = self._service_account_info(self.raw_service_account)
         self.credentials = Credentials.from_service_account_info(info, scopes=SCOPES)
+        self.logger.info("Google Sheets: используется Service Account %s", info.get("client_email", "unknown"))
         self.session = aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=self.request_timeout_sec)
         )
@@ -308,10 +309,27 @@ class GoogleSheetsStore:
         index = await self._load_row_index(tab)
         existing: list[dict[str, Any]] = []
         new_rows: list[list[Any]] = []
-        for row in rows:
+        for source_row in rows:
+            row = list(source_row)
             key = str(row[0]).strip()
             row_number = index.get(key)
             if row_number:
+                if tab == "MONTHLY_STATS":
+                    current_range = f"{tab}!A{row_number}:Q{row_number}"
+                    current_result = await self._request(
+                        "GET",
+                        f"/{quote(self.spreadsheet_id, safe='')}/values/{self._range_path(current_range)}",
+                    )
+                    current_values = (current_result.get("values") or [[]])[0]
+                    current_values = current_values + [""] * (17 - len(current_values))
+                    # Historical order imports must never erase actual income totals
+                    # already collected by the existing Fleet transactions pipeline.
+                    if row[6] in ("", None) and current_values[6] not in ("", None):
+                        row[6] = current_values[6]
+                    if row[13] in ("", None, False) and str(current_values[13]).lower() in ("true", "1", "yes"):
+                        row[13] = current_values[13]
+                    if row[13] in ("", None, False):
+                        row[15] = current_values[15]
                 existing.append({
                     "range": f"{tab}!A{row_number}:{COLUMN_END[tab]}{row_number}",
                     "values": [row],
