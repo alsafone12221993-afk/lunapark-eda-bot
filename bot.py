@@ -31,6 +31,7 @@ from fleet.cache_utils import (
     fleet_datetime_from_cache,
     fleet_parse_iso,
     merge_fleet_cache_payloads,
+    transaction_cache_item_key,
 )
 
 # ================= КОНФИГУРАЦИЯ =================
@@ -6883,13 +6884,7 @@ async def _fetch_driver_transactions(
 
 
 def _transaction_cache_item_key(tx: dict[str, Any]) -> str:
-    """Стабильный ключ операции; если API не вернул ID — хэшируем содержимое."""
-    for field in ("id", "transaction_id", "transactionId", "event_id"):
-        value = str(tx.get(field) or "").strip()
-        if value:
-            return f"id:{value}"
-    raw = json.dumps(tx, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
-    return "hash:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return transaction_cache_item_key(tx)
 
 
 async def _fetch_park_transactions(
