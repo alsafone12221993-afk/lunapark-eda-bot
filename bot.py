@@ -823,6 +823,7 @@ async def _finish_fleet_sync_job(job: dict[str, Any], success: bool, error: str 
         active_interval=FLEET_SYNC_ACTIVE_INTERVAL_SEC,
         idle_interval=FLEET_SYNC_IDLE_INTERVAL_SEC,
         save_cache=_save_fleet_response_cache,
+        parse_iso=_fleet_parse_iso,
     )
 
 async def _persist_courier_orders_to_postgres(
