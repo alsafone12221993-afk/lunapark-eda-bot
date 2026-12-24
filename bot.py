@@ -21,6 +21,7 @@ import asyncpg
 from aiohttp import web
 from fleet.reliability import FleetCircuitBreaker
 from fleet.http import FleetHttpClient
+from fleet.limits import fleet_request_group, fleet_semaphore_for_path
 
 # ================= КОНФИГУРАЦИЯ =================
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -1910,21 +1911,17 @@ async def fleet_metrics_worker() -> None:
             logger.exception("Fleet API metrics worker error")
 
 def _fleet_request_group(path: str) -> str:
-    if path == "/v1/parks/orders/track":
-        return "tracks"
-    if path in ("/v2/parks/transactions/list", "/v2/parks/driver-profiles/transactions/list"):
-        return "transactions"
-    if path == "/v2/parks/orders/list":
-        return "orders"
-    return "misc"
+    return fleet_request_group(path)
+
 
 def _fleet_semaphore(path: str) -> asyncio.Semaphore:
-    group = _fleet_request_group(path)
-    return {
-        "tracks": FLEET_TRACK_SEMAPHORE,
-        "transactions": FLEET_TRANSACTIONS_SEMAPHORE,
-        "orders": FLEET_ORDERS_SEMAPHORE,
-    }.get(group, FLEET_MISC_SEMAPHORE)
+    return fleet_semaphore_for_path(
+        path,
+        tracks=FLEET_TRACK_SEMAPHORE,
+        transactions=FLEET_TRANSACTIONS_SEMAPHORE,
+        orders=FLEET_ORDERS_SEMAPHORE,
+        misc=FLEET_MISC_SEMAPHORE,
+    )
 
 
 PENDING_PROFILES: dict[str, list[dict[str, Any]]] = {}
