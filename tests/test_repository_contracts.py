@@ -124,6 +124,23 @@ class RepositoryContracts(unittest.TestCase):
         self.assertIn("return yandex_headers(park)", self.bot)
         self.assertIn("from fleet.auth import yandex_headers", self.bot)
 
+
+    def test_fleet_cache_utils_are_extracted_and_wired(self):
+        cache_path = ROOT / "fleet" / "cache_utils.py"
+        self.assertTrue(cache_path.is_file())
+        cache = cache_path.read_text(encoding="utf-8")
+        for symbol in (
+            "def fleet_parse_iso(",
+            "def fleet_cache_entry_timestamp(",
+            "def merge_fleet_cache_payloads(",
+            "def fleet_datetime_from_cache(",
+        ):
+            self.assertIn(symbol, cache)
+        self.assertIn("return fleet_parse_iso(raw)", self.bot)
+        self.assertIn("return fleet_cache_entry_timestamp(item)", self.bot)
+        self.assertIn("return merge_fleet_cache_payloads(database_payload, local_payload)", self.bot)
+        self.assertIn("from fleet.cache_utils import", self.bot)
+
     def test_per_courier_fleet_endpoints(self):
         self.assertIn("_fetch_driver_profile_by_id", self.bot)
         self.assertIn("/v2/parks/driver-profiles/transactions/list", self.bot)
