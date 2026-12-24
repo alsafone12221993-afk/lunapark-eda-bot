@@ -27,7 +27,7 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
       - name: Compile bot
-        run: python -m py_compile bot.py fleet/reliability.py fleet/http.py fleet/limits.py fleet/client.py fleet/retry.py fleet/metrics.py fleet/auth.py fleet/cache_utils.py fleet/schema.py fleet/postgres.py fleet/postgres_workers.py fleet/postgres_store.py fleet/postgres_ledgers.py fleet/postgres_recovery.py fleet/sync_queue.py fleet/postgres_lifecycle.py fleet/sync_worker.py
+        run: python -m py_compile bot.py fleet/reliability.py fleet/http.py fleet/limits.py fleet/client.py fleet/retry.py fleet/metrics.py fleet/auth.py fleet/cache_utils.py fleet/schema.py fleet/postgres.py fleet/postgres_workers.py fleet/postgres_store.py fleet/postgres_ledgers.py fleet/postgres_recovery.py fleet/sync_queue.py fleet/postgres_lifecycle.py fleet/sync_worker.py fleet/postgres_couriers.py
       - name: Run Fleet reliability unit tests
         env:
           DATA_DIR: ${{ runner.temp }}/lunapark-fleet-sync-tests
