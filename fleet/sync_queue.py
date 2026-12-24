@@ -95,6 +95,7 @@ async def claim_sync_job(
 async def finish_sync_job(
     *, pool: Any, state_cache: dict, job: dict, success: bool, error: str,
     active_interval: int, idle_interval: int, save_cache: Callable,
+    parse_iso: Callable | None = None,
     now: Callable = time.time, rand: Callable = random.uniform,
 ) -> None:
     park_id, driver_id = str(job.get("park_id") or ""), str(job.get("driver_id") or "")
@@ -125,7 +126,7 @@ async def finish_sync_job(
     if success:
         state.update({"last_sync_at": now(), "fail_count": 0, "last_error": ""})
         seen = state.get("last_seen_at")
-        seen_dt = seen if isinstance(seen, datetime) else None
+        seen_dt = parse_iso(seen) if parse_iso else (seen if isinstance(seen, datetime) else None)
         recent = bool(seen_dt and (datetime.now(timezone.utc)-seen_dt).total_seconds() <= 7200)
         interval = active_interval if recent or str(state.get("work_status") or "").lower() in ("working","работает") else idle_interval
         state["next_sync_at"] = now()+int(interval*rand(.9,1.1))
