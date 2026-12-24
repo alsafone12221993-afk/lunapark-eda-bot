@@ -1,6 +1,6 @@
 """Normalized PostgreSQL schema for persistent Fleet courier data."""
 
-FLEET_RELIABILITY_DDL = (
+FLEET_SCHEMA_DDL = (
     """
     CREATE TABLE IF NOT EXISTS fleet_couriers (
         park_id TEXT NOT NULL,
