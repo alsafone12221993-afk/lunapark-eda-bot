@@ -77,6 +77,19 @@ class RepositoryContracts(unittest.TestCase):
         self.assertNotIn('create_task(_notify_fleet_circuit_open', circuit_block)
         self.assertNotIn('await tg_send_text(', circuit_block)
 
+
+    def test_fleet_request_client_is_extracted_and_wired(self):
+        client_path = ROOT / "fleet" / "client.py"
+        self.assertTrue(client_path.is_file())
+        client = client_path.read_text(encoding="utf-8")
+        self.assertIn("async def post_fleet_with_retry(", client)
+        self.assertIn('if resp.status == 429:', client)
+        self.assertIn("respect_retry_after=respect_retry_after", client)
+        self.assertIn("circuit_failure(group, last_err)", client)
+        self.assertIn("await recover_http_session(http_session)", client)
+        self.assertIn("return await post_fleet_with_retry(", self.bot)
+        self.assertIn("from fleet.client import post_fleet_with_retry", self.bot)
+
     def test_per_courier_fleet_endpoints(self):
         self.assertIn("_fetch_driver_profile_by_id", self.bot)
         self.assertIn("/v2/parks/driver-profiles/transactions/list", self.bot)
