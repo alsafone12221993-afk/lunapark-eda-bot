@@ -168,6 +168,19 @@ class RepositoryContracts(unittest.TestCase):
         self.assertIn("from fleet.schema import FLEET_SCHEMA_DDL", self.bot)
 
 
+    def test_fleet_postgres_workers_are_extracted_and_wired(self):
+        workers_path = ROOT / "fleet" / "postgres_workers.py"
+        self.assertTrue(workers_path.is_file())
+        workers = workers_path.read_text(encoding="utf-8")
+        self.assertIn("async def postgres_cache_worker(", workers)
+        self.assertIn("async def postgres_connection_worker(", workers)
+        self.assertIn("await pool.close()", workers)
+        self.assertIn("pool.terminate()", workers)
+        self.assertIn("await refresh_roster(force=True)", workers)
+        self.assertIn("await run_postgres_cache_worker(", self.bot)
+        self.assertIn("await run_postgres_connection_worker(", self.bot)
+        self.assertIn("from fleet.postgres_workers import", self.bot)
+
     def test_fleet_postgres_diagnostics_are_extracted_and_wired(self):
         postgres_path = ROOT / "fleet" / "postgres.py"
         self.assertTrue(postgres_path.is_file())
