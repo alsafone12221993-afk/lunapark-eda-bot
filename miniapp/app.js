@@ -21,6 +21,7 @@
     refreshing: false,
     statsLoaded: false,
     statsLoading: false,
+    statsPending: false,
     statsError: null,
     lastDataRefreshAt: 0,
     autoRefreshing: false,
@@ -180,8 +181,16 @@
       state.data.stats = result.stats || {};
       state.data.bonus = result.bonus || {};
       state.data.statsWarnings = result.warnings || [];
-      state.statsLoaded = true;
+      state.statsPending = Boolean(result.pending);
+      state.statsLoaded = !state.statsPending;
       state.lastDataRefreshAt = Date.now();
+      if (state.statsPending) {
+        window.setTimeout(function () {
+          if (state.data && state.statsPending && !state.statsLoading) {
+            void loadStats(true);
+          }
+        }, 10000);
+      }
       state.autoRefreshError = null;
     } catch (error) {
       state.statsError = error;
@@ -339,6 +348,11 @@
       return renderTopbar() + '<h1 class="view-title">Моя статистика</h1><div class="error-state">' +
         '<h2>Не удалось загрузить показатели</h2><p>' + escapeHtml(state.statsError.message || "Попробуй ещё раз.") + '</p>' +
         '<button class="primary-button" data-action="load-stats">Повторить загрузку</button></div>';
+    }
+    if (state.statsPending) {
+      return renderTopbar() + '<h1 class="view-title">Моя статистика</h1><div class="empty-state">' +
+        '<span class="loading-mark">↻</span><br>Готовим твою первую статистику. Данные загружаются в фоне — экран обновится автоматически.' +
+        '</div>';
     }
     if (!state.statsLoaded) {
       return renderTopbar() + '<h1 class="view-title">Моя статистика</h1><div class="empty-state">' +
