@@ -28,6 +28,8 @@ from fleet.metrics import fleet_metrics_worker as run_fleet_metrics_worker
 from fleet.auth import yandex_headers
 from fleet.schema import FLEET_SCHEMA_DDL
 from fleet.postgres import diagnose_postgres_network
+from fleet.google_sheets import GoogleSheetsStore
+from fleet.sheets_history import sheets_history_import_worker
 from fleet.postgres_store import persist_fleet_cache
 from fleet.postgres_recovery import migrate_legacy_fleet_cache, replay_local_fleet_cache
 from fleet.sync_queue import refresh_roster, claim_sync_job, finish_sync_job
@@ -664,6 +666,20 @@ _POSTGRES_CACHE_WORKER_INTERVAL_SEC = 15
 POSTGRES_HEALTHCHECK_INTERVAL_SEC = max(15, int(os.getenv("POSTGRES_HEALTHCHECK_INTERVAL_SEC", "30")))
 POSTGRES_RECONNECT_INTERVAL_SEC = max(15, int(os.getenv("POSTGRES_RECONNECT_INTERVAL_SEC", "60")))
 
+# Google Sheets is an optional durable ledger for courier profiles and orders.
+GOOGLE_SHEETS_ENABLED = os.getenv("GOOGLE_SHEETS_ENABLED", "0").strip().lower() in ("1", "true", "yes", "on")
+GOOGLE_SPREADSHEET_ID = os.getenv("GOOGLE_SPREADSHEET_ID", "").strip()
+GOOGLE_SERVICE_ACCOUNT_JSON = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+GOOGLE_SHEETS_BATCH_SIZE = max(1, min(500, int(os.getenv("GOOGLE_SHEETS_BATCH_SIZE", "150"))))
+GOOGLE_SHEETS_FLUSH_INTERVAL_SEC = max(10, int(os.getenv("GOOGLE_SHEETS_FLUSH_INTERVAL_SEC", "30")))
+GOOGLE_SHEETS_HISTORY_INTERVAL_SEC = max(10, int(os.getenv("GOOGLE_SHEETS_HISTORY_INTERVAL_SEC", "20")))
+GOOGLE_SHEETS_HISTORY_START_DATE = os.getenv("GOOGLE_SHEETS_HISTORY_START_DATE", "2018-01-01").strip()[:7]
+GOOGLE_SHEETS_REQUEST_TIMEOUT_SEC = max(8, int(os.getenv("GOOGLE_SHEETS_REQUEST_TIMEOUT_SEC", "20")))
+_GOOGLE_SHEETS_STORE: GoogleSheetsStore | None = None
+_SHEETS_HISTORY_STATE_FILE = _data_file("google_sheets_history_state.json")
+_SHEETS_HISTORY_STATE_CACHE: dict[str, dict[str, Any]] = {}
+_SHEETS_HYDRATED_COURIERS: set[str] = set()
+
 FLEET_RELIABILITY_DDL = FLEET_SCHEMA_DDL
 
 
@@ -795,9 +811,10 @@ async def _refresh_fleet_courier_roster(force: bool = False) -> None:
     global _FLEET_SYNC_LAST_ROSTER_REFRESH
     if force:
         _FLEET_SYNC_LAST_ROSTER_REFRESH = 0.0
+    couriers = _linked_couriers_from_users()
     _FLEET_SYNC_LAST_ROSTER_REFRESH = await refresh_roster(
         pool=_POSTGRES_POOL,
-        couriers=_linked_couriers_from_users(),
+        couriers=couriers,
         state_cache=FLEET_SYNC_STATE_CACHE,
         lock=_FLEET_SYNC_ROSTER_LOCK,
         last_refresh=_FLEET_SYNC_LAST_ROSTER_REFRESH,
@@ -806,6 +823,11 @@ async def _refresh_fleet_courier_roster(force: bool = False) -> None:
         save_cache=_save_fleet_response_cache,
         logger=logger,
     )
+    if _GOOGLE_SHEETS_STORE is not None:
+        try:
+            await _enqueue_sheets_roster(couriers)
+        except Exception as exc:
+            logger.warning("Google Sheets: не удалось поставить реестр курьеров в очередь (%s)", type(exc).__name__)
 
 async def _claim_fleet_sync_job() -> dict[str, Any] | None:
     return await claim_sync_job(
@@ -829,12 +851,26 @@ async def _finish_fleet_sync_job(job: dict[str, Any], success: bool, error: str 
         save_cache=_save_fleet_response_cache,
         parse_iso=_fleet_parse_iso,
     )
+    if _GOOGLE_SHEETS_STORE is not None:
+        key = f"{job.get('park_id')}:{job.get('driver_id')}"
+        try:
+            await _enqueue_sheets_sync_state(FLEET_SYNC_STATE_CACHE.get(key, job))
+        except Exception as exc:
+            logger.warning("Google Sheets: не удалось записать состояние синхронизации (%s)", type(exc).__name__)
 
 async def _persist_courier_orders_to_postgres(
     park: dict[str, str],
     driver_id: str,
     orders: list[dict[str, Any]],
 ) -> None:
+    if _GOOGLE_SHEETS_STORE is not None:
+        try:
+            transport = str((MINIAPP_DRIVER_PROFILE_CACHE.get(f"{park.get('park_id')}:{driver_id}") or {}).get("data", {}).get("category") or "Курьер")
+            await _GOOGLE_SHEETS_STORE.enqueue_rows(
+                "ORDERS", _sheets_order_rows(park, driver_id, orders, transport)
+            )
+        except Exception as exc:
+            logger.warning("Google Sheets: заказы сохранены в локальном кэше, enqueue failed (%s)", type(exc).__name__)
     await persist_courier_orders(
         pool=_POSTGRES_POOL,
         park=park,
@@ -863,6 +899,12 @@ async def _persist_courier_transactions_to_postgres(
 
 
 async def _persist_courier_snapshot_to_postgres(park: dict[str, str], driver: dict[str, Any], telegram_id: str = "", last_seen_at: datetime | None = None) -> None:
+    if _GOOGLE_SHEETS_STORE is not None:
+        try:
+            await _enqueue_sheets_courier(park, driver, telegram_id=telegram_id, last_seen_at=last_seen_at)
+            await _enqueue_sheets_monthly(str(park.get("park_id") or ""), str(driver.get("id") or ""))
+        except Exception as exc:
+            logger.warning("Google Sheets: снимок курьера не поставлен в очередь (%s)", type(exc).__name__)
     await persist_courier_snapshot(
         pool=_POSTGRES_POOL, monthly_summaries=MONTHLY_COURIER_SUMMARIES,
         safe_float=_safe_float, park=park, driver=driver,
@@ -876,6 +918,39 @@ async def _merge_order_distances_from_postgres(park: dict[str, str], driver_id: 
     )
 
 async def _hydrate_courier_cache_from_postgres(park: dict[str, str], driver_id: str) -> None:
+    if _GOOGLE_SHEETS_STORE is not None:
+        cache_key = f"{park.get('park_id')}:{driver_id}"
+        if cache_key not in _SHEETS_HYDRATED_COURIERS:
+            try:
+                rows = await _GOOGLE_SHEETS_STORE.monthly_stats_for_courier(
+                    str(park.get("park_id") or ""), str(driver_id)
+                )
+                for row in rows:
+                    row_key = str(row[0] or "")
+                    if not row_key:
+                        continue
+                    MONTHLY_COURIER_SUMMARIES[row_key] = {
+                        "park_id": str(row[1] or ""),
+                        "driver_id": str(row[2] or ""),
+                        "month": str(row[3] or ""),
+                        "orders": int(float(row[4])) if row[4] not in ("", None) else None,
+                        "order_amount_rub": _safe_float(row[5]) if row[5] not in ("", None) else None,
+                        "earned_rub": _safe_float(row[6]) if row[6] not in ("", None) else None,
+                        "distance_km": _safe_float(row[7]) if row[7] not in ("", None) else None,
+                        "distance_missing_orders": int(float(row[8])) if row[8] not in ("", None) else None,
+                        "distance_estimated_orders": int(float(row[9])) if row[9] not in ("", None) else None,
+                        "transport_type": str(row[10] or "Курьер"),
+                        "distance_verb": str(row[11] or ""),
+                        "orders_collected": str(row[12]).lower() in ("true", "1", "yes"),
+                        "income_collected": str(row[13]).lower() in ("true", "1", "yes"),
+                        "orders_stale": str(row[14]).lower() in ("true", "1", "yes"),
+                        "income_stale": str(row[15]).lower() in ("true", "1", "yes"),
+                        "updated_at": str(row[16] or ""),
+                    }
+                _SHEETS_HYDRATED_COURIERS.add(cache_key)
+                logger.info("Google Sheets: восстановлены месячные итоги driver=%s months=%s", driver_id[:10], len(rows))
+            except Exception as exc:
+                logger.warning("Google Sheets: не удалось восстановить месячные итоги driver=%s error=%s", driver_id[:10], type(exc).__name__)
     await hydrate_courier_cache(
         pool=_POSTGRES_POOL, park=park, driver_id=driver_id,
         transactions_cache=DRIVER_TRANSACTIONS_CACHE,
@@ -885,6 +960,11 @@ async def _hydrate_courier_cache_from_postgres(park: dict[str, str], driver_id: 
     )
 
 async def _persist_monthly_summaries_to_postgres(park_id: str, driver_id: str) -> None:
+    if _GOOGLE_SHEETS_STORE is not None:
+        try:
+            await _enqueue_sheets_monthly(park_id, driver_id)
+        except Exception as exc:
+            logger.warning("Google Sheets: месячные итоги не поставлены в очередь (%s)", type(exc).__name__)
     await persist_monthly_summaries(
         pool=_POSTGRES_POOL, monthly_summaries=MONTHLY_COURIER_SUMMARIES,
         safe_float=_safe_float, park_id=park_id, driver_id=driver_id,
@@ -925,6 +1005,279 @@ async def _close_postgres_cache() -> None:
         set_pool=_set_postgres_pool,
         persist_cache=_persist_fleet_cache_to_postgres,
     )
+
+
+def _save_sheets_history_state(state: dict[str, dict[str, Any]]) -> None:
+    _write_json(_SHEETS_HISTORY_STATE_FILE, state)
+
+
+def _parse_sheets_profile_start(profile: dict[str, Any]) -> str | None:
+    for key in (
+        "created_date", "created_at", "createdDate", "registered_at",
+        "registration_date", "activated_at", "activation_date", "first_work_date",
+    ):
+        raw = profile.get(key)
+        if not raw:
+            continue
+        try:
+            if isinstance(raw, (int, float)):
+                dt = datetime.fromtimestamp(float(raw), timezone.utc)
+            else:
+                value = str(raw).strip().replace("Z", "+00:00")
+                try:
+                    dt = datetime.fromisoformat(value)
+                except ValueError:
+                    dt = datetime.strptime(value[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(MSK_TZ).strftime("%Y-%m")
+        except (TypeError, ValueError, OverflowError, OSError):
+            continue
+    return None
+
+
+def _sheets_order_rows(
+    park: dict[str, str],
+    driver_id: str,
+    orders: list[dict[str, Any]],
+    transport_type: str = "Курьер",
+) -> list[list[Any]]:
+    park_id = str(park.get("park_id") or "")
+    rows: list[list[Any]] = []
+    stamp = datetime.now(timezone.utc).isoformat()
+    for order in orders:
+        if not isinstance(order, dict):
+            continue
+        order_id = str(order.get("id") or "").strip()
+        if not order_id:
+            raw = json.dumps(order, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+            order_id = "hash:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        created_at = str(order.get("created_at") or order.get("booked_at") or "")
+        ended_at = str(order.get("ended_at") or order.get("updated_at") or "")
+        rows.append([
+            f"{park_id}:{order_id}",
+            park_id,
+            str(driver_id),
+            order_id,
+            created_at,
+            ended_at,
+            str(order.get("status") or ""),
+            round(_extract_order_price(order), 2),
+            round(_extract_order_distance_km(order), 3),
+            str(transport_type or "Курьер"),
+            json.dumps(order, ensure_ascii=False, separators=(",", ":"), default=str),
+            stamp,
+        ])
+    return rows
+
+
+def _sheets_monthly_row(
+    park: dict[str, str],
+    driver_id: str,
+    month_key: str,
+    orders: list[dict[str, Any]],
+    transport_type: str = "Курьер",
+) -> list[Any]:
+    park_id = str(park.get("park_id") or "")
+    completed = [
+        item for item in orders
+        if isinstance(item, dict) and _is_completed_order_status(str(item.get("status") or "complete"))
+    ]
+    distances = [_extract_order_distance_km(item) for item in completed]
+    distance_total = sum(value for value in distances if value > 0)
+    missing = sum(1 for value in distances if value <= 0)
+    order_amount = sum(_extract_order_price(item) for item in completed)
+    transport = str(transport_type or "Курьер")
+    stamp = datetime.now(timezone.utc).isoformat()
+    return [
+        f"{park_id}:{driver_id}:{month_key}",
+        park_id,
+        str(driver_id),
+        month_key,
+        len(completed),
+        round(order_amount, 2),
+        "",
+        round(distance_total, 2),
+        missing,
+        0,
+        transport,
+        _courier_distance_verb(transport),
+        True,
+        False,
+        False,
+        False,
+        stamp,
+    ]
+
+
+async def _enqueue_sheets_roster(couriers: list[dict[str, Any]]) -> None:
+    store = _GOOGLE_SHEETS_STORE
+    if store is None or not couriers:
+        return
+    stamp = datetime.now(timezone.utc).isoformat()
+    rows = []
+    for item in couriers:
+        park_id = str(item.get("park_id") or "")
+        driver_id = str(item.get("driver_id") or "")
+        if not park_id or not driver_id:
+            continue
+        rows.append([
+            f"{park_id}:{driver_id}", park_id, driver_id,
+            str(item.get("telegram_id") or ""), str(item.get("phone") or ""),
+            str(item.get("full_name") or ""), str(item.get("city") or ""),
+            str(item.get("transport_type") or ""), str(item.get("work_status") or ""),
+            "", str(item.get("last_seen_at") or ""), stamp,
+            json.dumps(item, ensure_ascii=False, separators=(",", ":"), default=str),
+        ])
+    if rows:
+        await store.enqueue_rows("COURIERS", rows)
+
+
+async def _enqueue_sheets_courier(
+    park: dict[str, str],
+    driver: dict[str, Any],
+    telegram_id: str = "",
+    last_seen_at: datetime | None = None,
+) -> None:
+    store = _GOOGLE_SHEETS_STORE
+    if store is None:
+        return
+    park_id = str(park.get("park_id") or "")
+    driver_id = str(driver.get("id") or "")
+    if not park_id or not driver_id:
+        return
+    phone = str(driver.get("phone") or "")
+    full_name = str(driver.get("full_name") or driver.get("name") or "")
+    transport = str(driver.get("category") or driver.get("transport_hint") or "Курьер")
+    rows = [[
+        f"{park_id}:{driver_id}", park_id, driver_id, str(telegram_id or ""),
+        phone, full_name, str(driver.get("city") or ""),
+        transport, str(driver.get("work_status") or ""),
+        round(_safe_float(driver.get("balance")), 2),
+        last_seen_at.isoformat() if last_seen_at else "",
+        datetime.now(timezone.utc).isoformat(),
+        json.dumps(driver, ensure_ascii=False, separators=(",", ":"), default=str),
+    ]]
+    await store.enqueue_rows("COURIERS", rows)
+
+
+async def _enqueue_sheets_monthly(park_id: str, driver_id: str) -> None:
+    store = _GOOGLE_SHEETS_STORE
+    if store is None:
+        return
+    prefix = f"{park_id}:{driver_id}:"
+    rows = []
+    for key, item in MONTHLY_COURIER_SUMMARIES.items():
+        if not key.startswith(prefix) or not isinstance(item, dict):
+            continue
+        month = str(item.get("month") or key.rsplit(":", 1)[-1])
+        rows.append([
+            key, park_id, driver_id, month,
+            int(item["orders"]) if item.get("orders") is not None else "",
+            round(_safe_float(item.get("order_amount_rub")), 2) if item.get("order_amount_rub") is not None else "",
+            round(_safe_float(item.get("earned_rub")), 2) if item.get("earned_rub") is not None else "",
+            round(_safe_float(item.get("distance_km")), 2) if item.get("distance_km") is not None else "",
+            int(item["distance_missing_orders"]) if item.get("distance_missing_orders") is not None else "",
+            int(item["distance_estimated_orders"]) if item.get("distance_estimated_orders") is not None else "",
+            str(item.get("transport_type") or "Курьер"),
+            str(item.get("distance_verb") or _courier_distance_verb(str(item.get("transport_type") or ""))),
+            bool(item.get("orders_collected")),
+            bool(item.get("income_collected")),
+            bool(item.get("orders_stale")),
+            bool(item.get("income_stale")),
+            str(item.get("updated_at") or datetime.now(timezone.utc).isoformat()),
+        ])
+    if rows:
+        await store.enqueue_rows("MONTHLY_STATS", rows)
+
+
+async def _enqueue_sheets_sync_state(job: dict[str, Any]) -> None:
+    store = _GOOGLE_SHEETS_STORE
+    if store is None:
+        return
+    park_id = str(job.get("park_id") or "")
+    driver_id = str(job.get("driver_id") or "")
+    if not park_id or not driver_id:
+        return
+
+    def _iso(value: Any) -> str:
+        try:
+            number = float(value or 0)
+            return datetime.fromtimestamp(number, timezone.utc).isoformat() if number > 0 else ""
+        except (TypeError, ValueError, OSError):
+            return str(value or "")
+
+    rows = [[
+        f"{park_id}:{driver_id}", park_id, driver_id,
+        str(job.get("telegram_id") or ""), str(job.get("phone") or ""),
+        str(job.get("work_status") or ""), _iso(job.get("last_seen_at")),
+        _iso(job.get("next_sync_at")), _iso(job.get("last_sync_at")),
+        _iso(job.get("lease_until")), int(job.get("fail_count") or 0),
+        str(job.get("last_error") or "")[:300],
+        datetime.now(timezone.utc).isoformat(),
+    ]]
+    await store.enqueue_rows("SYNC_QUEUE", rows)
+
+
+async def _init_google_sheets() -> bool:
+    global _GOOGLE_SHEETS_STORE, _SHEETS_HISTORY_STATE_CACHE
+    if not GOOGLE_SHEETS_ENABLED:
+        return False
+    if not GOOGLE_SPREADSHEET_ID or not GOOGLE_SERVICE_ACCOUNT_JSON:
+        logger.error(
+            "Google Sheets включён, но отсутствуют GOOGLE_SPREADSHEET_ID и/или GOOGLE_SERVICE_ACCOUNT_JSON"
+        )
+        return False
+    store = GoogleSheetsStore(
+        spreadsheet_id=GOOGLE_SPREADSHEET_ID,
+        service_account_json=GOOGLE_SERVICE_ACCOUNT_JSON,
+        outbox_path=_data_file("google_sheets_outbox.json"),
+        request_timeout_sec=GOOGLE_SHEETS_REQUEST_TIMEOUT_SEC,
+        batch_size=GOOGLE_SHEETS_BATCH_SIZE,
+        logger=logger,
+    )
+    try:
+        await store.initialize()
+        _GOOGLE_SHEETS_STORE = store
+        loaded = _read_json(_SHEETS_HISTORY_STATE_FILE, {})
+        _SHEETS_HISTORY_STATE_CACHE = loaded if isinstance(loaded, dict) else {}
+        return True
+    except Exception as exc:
+        await store.close()
+        logger.exception("Google Sheets: инициализация не удалась (%s); будет использован резервный режим", type(exc).__name__)
+        _GOOGLE_SHEETS_STORE = None
+        return False
+
+
+async def _run_sheets_history_import_worker() -> None:
+    if _GOOGLE_SHEETS_STORE is None:
+        return
+    await sheets_history_import_worker(
+        store=_GOOGLE_SHEETS_STORE,
+        get_couriers=_linked_couriers_from_users,
+        get_park=get_park_by_id,
+        get_session=_get_fleet_http_session,
+        fetch_profile=_fetch_driver_profile_by_id,
+        fetch_orders=_fetch_driver_orders_window,
+        parse_profile_start=_parse_sheets_profile_start,
+        build_order_rows=_sheets_order_rows,
+        build_monthly_row=_sheets_monthly_row,
+        save_state=_save_sheets_history_state,
+        state_cache=_SHEETS_HISTORY_STATE_CACHE,
+        fallback_start_month=GOOGLE_SHEETS_HISTORY_START_DATE,
+        current_month=lambda: datetime.now(MSK_TZ).strftime("%Y-%m"),
+        logger=logger,
+        interval_sec=GOOGLE_SHEETS_HISTORY_INTERVAL_SEC,
+    )
+
+
+async def _close_google_sheets() -> None:
+    if _GOOGLE_SHEETS_STORE is not None:
+        try:
+            await _GOOGLE_SHEETS_STORE.flush_outbox()
+        except Exception as exc:
+            logger.warning("Google Sheets: финальная отправка outbox не удалась (%s)", type(exc).__name__)
+        await _GOOGLE_SHEETS_STORE.close()
 
 async def _get_fleet_http_session(fallback: aiohttp.ClientSession | None = None) -> aiohttp.ClientSession:
     return await _FLEET_HTTP_CLIENT.get_session(fallback)
@@ -9588,6 +9941,7 @@ async def handle_miniapp_stats(request: web.Request) -> web.Response:
 async def handle_miniapp_monthly_history(request: web.Request) -> web.Response:
     try:
         _chat_id, _telegram_user, _user_record, driver, park, _session, _request_payload = await _miniapp_context(request)
+        await _hydrate_courier_cache_from_postgres(park, str(driver["id"]))
         prefix = f"{park['park_id']}:{driver['id']}:"
         records: list[dict[str, Any]] = []
 
@@ -9854,7 +10208,7 @@ async def _sync_one_registered_courier(job: dict[str, Any]) -> dict[str, Any]:
 async def fleet_courier_sync_worker(worker_number: int) -> None:
     await run_fleet_courier_sync_worker(
         worker_number,
-        postgres_enabled=lambda: _POSTGRES_POOL is not None,
+        postgres_enabled=lambda: _POSTGRES_POOL is not None or _GOOGLE_SHEETS_STORE is not None,
         active_interval=FLEET_SYNC_ACTIVE_INTERVAL_SEC,
         idle_interval=FLEET_SYNC_IDLE_INTERVAL_SEC,
         refresh_roster=_refresh_fleet_courier_roster,
@@ -9865,10 +10219,15 @@ async def fleet_courier_sync_worker(worker_number: int) -> None:
     )
 
 async def build_fleet_sync_status_text() -> str:
+    storage_label = (
+        "Google Sheets + локальный JSON outbox"
+        if _GOOGLE_SHEETS_STORE is not None
+        else ("PostgreSQL" if _POSTGRES_POOL is not None else "локальный JSON (один экземпляр)")
+    )
     lines = [
         "🔧 FLEET SYNC — СОСТОЯНИЕ",
         "",
-        f"Хранилище: {'PostgreSQL' if _POSTGRES_POOL is not None else 'локальный JSON (один экземпляр)'}",
+        f"Хранилище: {storage_label}",
         f"Интервалы: активные {FLEET_SYNC_ACTIVE_INTERVAL_SEC // 60} мин · остальные {FLEET_SYNC_IDLE_INTERVAL_SEC // 60} мин",
         f"Воркеры: {FLEET_SYNC_WORKERS}",
     ]
@@ -9944,10 +10303,18 @@ async def build_fleet_sync_status_text() -> str:
 
 
 async def on_startup(app: web.Application) -> None:
-    postgres_ready = await _init_postgres_cache()
-    app["postgres_cache_worker"] = asyncio.create_task(postgres_cache_worker())
-    if DATABASE_URL:
-        app["postgres_connection_worker"] = asyncio.create_task(postgres_connection_worker())
+    sheets_ready = await _init_google_sheets()
+    if sheets_ready:
+        _load_fleet_response_cache()
+        postgres_ready = False
+        app["google_sheets_worker"] = asyncio.create_task(
+            _GOOGLE_SHEETS_STORE.worker(interval_sec=GOOGLE_SHEETS_FLUSH_INTERVAL_SEC)
+        )
+    else:
+        postgres_ready = await _init_postgres_cache()
+        app["postgres_cache_worker"] = asyncio.create_task(postgres_cache_worker())
+        if DATABASE_URL:
+            app["postgres_connection_worker"] = asyncio.create_task(postgres_connection_worker())
     await _get_fleet_http_session()
     logger.info("Fleet API: общий HTTP-клиент создан (keep-alive, pool limit=20, per-host=8)")
     app["delayed_worker"] = asyncio.create_task(delayed_notifications_worker())
@@ -9955,12 +10322,14 @@ async def on_startup(app: web.Application) -> None:
     app["demand_worker"] = asyncio.create_task(demand_monitor_worker())
     app["fleet_metrics_worker"] = asyncio.create_task(fleet_metrics_worker())
 
-    if _POSTGRES_POOL is None:
+    if _POSTGRES_POOL is None and _GOOGLE_SHEETS_STORE is None:
         logger.warning(
-            "Fleet background sync: PostgreSQL недоступен; включён локальный JSON-режим. "
-            "Для нескольких экземпляров приложения требуется PostgreSQL и постоянное хранилище."
+            "Fleet background sync: PostgreSQL и Google Sheets недоступны; включён локальный JSON-режим. "
+            "Для нескольких экземпляров приложения требуется внешнее хранилище."
         )
     await _refresh_fleet_courier_roster(force=True)
+    if _GOOGLE_SHEETS_STORE is not None:
+        app["sheets_history_worker"] = asyncio.create_task(_run_sheets_history_import_worker())
     for worker_number in range(FLEET_SYNC_WORKERS):
         task_key = f"fleet_sync_worker_{worker_number + 1}"
         app[task_key] = asyncio.create_task(fleet_courier_sync_worker(worker_number + 1))
@@ -10028,7 +10397,7 @@ async def on_cleanup(app: web.Application) -> None:
     cleanup_keys = (
         "polling_task", "delayed_worker", "ephemeral_worker", "demand_worker",
         "fleet_metrics_worker", "wazzup_webhook_task", "postgres_cache_worker",
-        "postgres_connection_worker", *worker_keys,
+        "postgres_connection_worker", "google_sheets_worker", "sheets_history_worker", *worker_keys,
     )
     for task_key in cleanup_keys:
         task = app.get(task_key)
@@ -10039,6 +10408,7 @@ async def on_cleanup(app: web.Application) -> None:
             except asyncio.CancelledError:
                 pass
     await _close_postgres_cache()
+    await _close_google_sheets()
     await _close_fleet_http_session()
 
 
