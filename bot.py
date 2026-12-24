@@ -29,6 +29,7 @@ from fleet.auth import yandex_headers
 from fleet.schema import FLEET_SCHEMA_DDL
 from fleet.postgres import diagnose_postgres_network
 from fleet.postgres_store import persist_fleet_cache
+from fleet.postgres_recovery import migrate_legacy_fleet_cache, replay_local_fleet_cache
 from fleet.postgres_ledgers import (
     persist_courier_orders,
     persist_courier_transactions,
@@ -663,83 +664,17 @@ async def _diagnose_postgres_network() -> tuple[bool, str]:
 
 
 async def _migrate_legacy_fleet_cache_to_postgres() -> None:
-    """One-time, idempotent migration from the previous monolithic JSON cache."""
-    if _POSTGRES_POOL is None:
-        return
-    migration_key = "legacy_fleet_json_to_normalized_v1"
-    async with _POSTGRES_POOL.acquire() as lock_conn:
-        locked = await lock_conn.fetchval(
-            "SELECT pg_try_advisory_lock(hashtext($1))",
-            migration_key,
-        )
-        if not locked:
-            logger.info("Fleet legacy cache migration is already running in another instance")
-            return
-        try:
-            completed = await lock_conn.fetchval(
-                "SELECT 1 FROM fleet_schema_migrations WHERE migration_key=$1",
-                migration_key,
-            )
-            if completed:
-                return
-
-            migrated_orders = 0
-            migrated_transactions = 0
-            migrated_months = 0
-
-            for cache_key, item in list(DRIVER_TRANSACTIONS_CACHE.items()):
-                if not isinstance(item, dict) or not isinstance(item.get("items"), list):
-                    continue
-                parts = str(cache_key).split(":", 1)
-                if len(parts) != 2:
-                    continue
-                park_id, driver_id = parts
-                park = get_park_by_id(park_id)
-                await _persist_courier_transactions_to_postgres(
-                    park, driver_id, item["items"]
-                )
-                migrated_transactions += len(item["items"])
-
-            for cache_key, item in list(DRIVER_MONTH_ORDERS_CACHE.items()):
-                if not isinstance(item, dict) or not isinstance(item.get("items"), list):
-                    continue
-                parts = str(cache_key).split(":", 2)
-                if len(parts) != 3:
-                    continue
-                park_id, driver_id, _month = parts
-                park = get_park_by_id(park_id)
-                await _persist_courier_orders_to_postgres(
-                    park, driver_id, item["items"]
-                )
-                migrated_orders += len(item["items"])
-
-            drivers_with_months: set[tuple[str, str]] = set()
-            for cache_key in MONTHLY_COURIER_SUMMARIES:
-                parts = str(cache_key).split(":", 2)
-                if len(parts) == 3:
-                    drivers_with_months.add((parts[0], parts[1]))
-            for park_id, driver_id in drivers_with_months:
-                await _persist_monthly_summaries_to_postgres(park_id, driver_id)
-                migrated_months += 1
-
-            await lock_conn.execute(
-                """
-                INSERT INTO fleet_schema_migrations (migration_key, completed_at)
-                VALUES ($1, NOW())
-                ON CONFLICT (migration_key) DO UPDATE SET completed_at=NOW()
-                """,
-                migration_key,
-            )
-            logger.info(
-                "Fleet legacy JSON migration completed: transactions=%s orders=%s courier_month_archives=%s",
-                migrated_transactions, migrated_orders, migrated_months,
-            )
-        finally:
-            await lock_conn.execute(
-                "SELECT pg_advisory_unlock(hashtext($1))",
-                migration_key,
-            )
-
+    await migrate_legacy_fleet_cache(
+        pool=_POSTGRES_POOL,
+        transactions_cache=DRIVER_TRANSACTIONS_CACHE,
+        orders_cache=DRIVER_MONTH_ORDERS_CACHE,
+        monthly_summaries=MONTHLY_COURIER_SUMMARIES,
+        get_park_by_id=get_park_by_id,
+        persist_transactions=_persist_courier_transactions_to_postgres,
+        persist_orders=_persist_courier_orders_to_postgres,
+        persist_monthly=_persist_monthly_summaries_to_postgres,
+        logger=logger,
+    )
 
 def _fleet_cache_entry_timestamp(item: Any) -> float:
     return fleet_cache_entry_timestamp(item)
@@ -756,99 +691,21 @@ def _fleet_datetime_from_cache(value: Any) -> datetime | None:
 
 
 async def _sync_local_fleet_cache_to_postgres() -> None:
-    """Replays cache entries collected during a PostgreSQL outage into normalized tables."""
-    if _POSTGRES_POOL is None:
-        return
-
-    for cache_key, item in list(DRIVER_TRANSACTIONS_CACHE.items()):
-        if not isinstance(item, dict) or not isinstance(item.get("items"), list):
-            continue
-        parts = str(cache_key).split(":", 1)
-        if len(parts) != 2:
-            continue
-        try:
-            park = get_park_by_id(parts[0])
-            await _persist_courier_transactions_to_postgres(park, parts[1], item["items"])
-        except Exception as exc:
-            logger.warning(
-                "PostgreSQL recovery: transactions merge failed driver=%s error=%s",
-                parts[1][:10], type(exc).__name__,
-            )
-
-    for cache_key, item in list(DRIVER_MONTH_ORDERS_CACHE.items()):
-        if not isinstance(item, dict) or not isinstance(item.get("items"), list):
-            continue
-        parts = str(cache_key).split(":", 2)
-        if len(parts) != 3:
-            continue
-        try:
-            park = get_park_by_id(parts[0])
-            await _persist_courier_orders_to_postgres(park, parts[1], item["items"])
-        except Exception as exc:
-            logger.warning(
-                "PostgreSQL recovery: orders merge failed driver=%s month=%s error=%s",
-                parts[1][:10], parts[2], type(exc).__name__,
-            )
-
-    drivers_with_months: set[tuple[str, str]] = set()
-    for cache_key in MONTHLY_COURIER_SUMMARIES:
-        parts = str(cache_key).split(":", 2)
-        if len(parts) == 3:
-            drivers_with_months.add((parts[0], parts[1]))
-    for park_id, driver_id in drivers_with_months:
-        try:
-            await _persist_monthly_summaries_to_postgres(park_id, driver_id)
-        except Exception as exc:
-            logger.warning(
-                "PostgreSQL recovery: monthly summaries merge failed driver=%s error=%s",
-                driver_id[:10], type(exc).__name__,
-            )
-
-    if FLEET_SYNC_STATE_CACHE:
-        async with _POSTGRES_POOL.acquire() as conn:
-            for cache_key, state in list(FLEET_SYNC_STATE_CACHE.items()):
-                if not isinstance(state, dict):
-                    continue
-                parts = str(cache_key).split(":", 1)
-                if len(parts) != 2:
-                    continue
-                park_id, driver_id = parts
-                next_sync_at = _fleet_datetime_from_cache(state.get("next_sync_at")) or datetime.now(timezone.utc)
-                last_seen_at = _fleet_datetime_from_cache(state.get("last_seen_at"))
-                last_sync_at = _fleet_datetime_from_cache(state.get("last_sync_at"))
-                await conn.execute(
-                    """
-                    INSERT INTO fleet_courier_sync_state
-                        (park_id, driver_id, telegram_id, phone, work_status, last_seen_at,
-                         next_sync_at, last_sync_at, fail_count, last_error, updated_at)
-                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NOW())
-                    ON CONFLICT (park_id, driver_id) DO UPDATE SET
-                        telegram_id=COALESCE(NULLIF(EXCLUDED.telegram_id,''), fleet_courier_sync_state.telegram_id),
-                        phone=COALESCE(NULLIF(EXCLUDED.phone,''), fleet_courier_sync_state.phone),
-                        work_status=COALESCE(NULLIF(EXCLUDED.work_status,''), fleet_courier_sync_state.work_status),
-                        last_seen_at=COALESCE(EXCLUDED.last_seen_at, fleet_courier_sync_state.last_seen_at),
-                        next_sync_at=EXCLUDED.next_sync_at,
-                        last_sync_at=COALESCE(EXCLUDED.last_sync_at, fleet_courier_sync_state.last_sync_at),
-                        fail_count=EXCLUDED.fail_count,
-                        last_error=EXCLUDED.last_error,
-                        updated_at=NOW()
-                    """,
-                    park_id, driver_id,
-                    str(state.get("telegram_id") or ""),
-                    str(state.get("phone") or ""),
-                    str(state.get("work_status") or ""),
-                    last_seen_at, next_sync_at, last_sync_at,
-                    int(state.get("fail_count") or 0),
-                    str(state.get("last_error") or "")[:300],
-                )
-
-    await _persist_fleet_cache_to_postgres()
-    logger.info(
-        "PostgreSQL recovery: локальные данные объединены с БД (transactions=%s month_order_caches=%s monthly_summaries=%s sync_states=%s)",
-        len(DRIVER_TRANSACTIONS_CACHE), len(DRIVER_MONTH_ORDERS_CACHE),
-        len(MONTHLY_COURIER_SUMMARIES), len(FLEET_SYNC_STATE_CACHE),
+    await replay_local_fleet_cache(
+        pool=_POSTGRES_POOL,
+        transactions_cache=DRIVER_TRANSACTIONS_CACHE,
+        orders_cache=DRIVER_MONTH_ORDERS_CACHE,
+        monthly_summaries=MONTHLY_COURIER_SUMMARIES,
+        sync_state_cache=FLEET_SYNC_STATE_CACHE,
+        get_park_by_id=get_park_by_id,
+        persist_transactions=_persist_courier_transactions_to_postgres,
+        persist_orders=_persist_courier_orders_to_postgres,
+        persist_monthly=_persist_monthly_summaries_to_postgres,
+        datetime_from_cache=_fleet_datetime_from_cache,
+        persist_fleet_cache=_persist_fleet_cache_to_postgres,
+        logger=logger,
+        datetime_now=lambda: datetime.now(timezone.utc),
     )
-
 
 async def _init_postgres_cache_impl() -> bool:
     global _POSTGRES_POOL
