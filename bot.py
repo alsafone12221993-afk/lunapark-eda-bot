@@ -28,6 +28,10 @@ from fleet.metrics import fleet_metrics_worker as run_fleet_metrics_worker
 from fleet.auth import yandex_headers
 from fleet.schema import FLEET_SCHEMA_DDL
 from fleet.postgres import diagnose_postgres_network
+from fleet.postgres_workers import (
+    postgres_cache_worker as run_postgres_cache_worker,
+    postgres_connection_worker as run_postgres_connection_worker,
+)
 from fleet.cache_utils import (
     fleet_cache_entry_timestamp,
     fleet_datetime_from_cache,
@@ -1586,82 +1590,32 @@ async def _persist_monthly_summaries_to_postgres(
 
 
 async def postgres_cache_worker() -> None:
-    """Периодически зеркалирует Fleet JSON cache в PostgreSQL."""
-    last_mtime = -1.0
-    while True:
-        try:
-            await asyncio.sleep(_POSTGRES_CACHE_WORKER_INTERVAL_SEC)
-            if _POSTGRES_POOL is None:
-                continue
-            try:
-                mtime = os.path.getmtime(FLEET_CACHE_FILE)
-            except OSError:
-                continue
-            if mtime != last_mtime:
-                if await _persist_fleet_cache_to_postgres():
-                    last_mtime = mtime
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("PostgreSQL cache worker error")
+    await run_postgres_cache_worker(
+        get_pool=lambda: _POSTGRES_POOL,
+        persist_cache=_persist_fleet_cache_to_postgres,
+        cache_file=FLEET_CACHE_FILE,
+        interval_sec=_POSTGRES_CACHE_WORKER_INTERVAL_SEC,
+        logger=logger,
+    )
 
 
 async def postgres_connection_worker() -> None:
-    """Проверяет соединение с PostgreSQL и автоматически восстанавливает его после обрыва."""
+    await run_postgres_connection_worker(
+        database_url=DATABASE_URL,
+        get_pool=lambda: _POSTGRES_POOL,
+        set_pool=_set_postgres_pool,
+        healthcheck_interval_sec=POSTGRES_HEALTHCHECK_INTERVAL_SEC,
+        reconnect_interval_sec=POSTGRES_RECONNECT_INTERVAL_SEC,
+        init_cache=_init_postgres_cache,
+        refresh_roster=_refresh_fleet_courier_roster,
+        save_local_cache=_save_fleet_response_cache,
+        logger=logger,
+    )
+
+
+def _set_postgres_pool(pool) -> None:
     global _POSTGRES_POOL
-    if not DATABASE_URL:
-        logger.info("PostgreSQL reconnect worker: DATABASE_URL отсутствует, повторное подключение отключено")
-        return
-
-    while True:
-        try:
-            await asyncio.sleep(POSTGRES_HEALTHCHECK_INTERVAL_SEC)
-            pool = _POSTGRES_POOL
-            if pool is not None:
-                try:
-                    async with pool.acquire(timeout=5) as conn:
-                        await asyncio.wait_for(conn.fetchval("SELECT 1"), timeout=5)
-                    continue
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    logger.warning(
-                        "PostgreSQL health check failed; переключаемся на локальный резерв: %s",
-                        type(exc).__name__,
-                    )
-                    if _POSTGRES_POOL is pool:
-                        _POSTGRES_POOL = None
-                    _save_fleet_response_cache()
-                    try:
-                        await asyncio.wait_for(pool.close(), timeout=5)
-                    except Exception:
-                        try:
-                            pool.terminate()
-                        except Exception:
-                            pass
-
-            if _POSTGRES_POOL is None:
-                try:
-                    logger.warning(
-                        "PostgreSQL reconnect: следующая попытка подключения через проверку (интервал=%ss)",
-                        POSTGRES_RECONNECT_INTERVAL_SEC,
-                    )
-                    recovered = await _init_postgres_cache()
-                    if recovered:
-                        await _refresh_fleet_courier_roster(force=True)
-                        logger.info("PostgreSQL reconnect: соединение восстановлено, локальные данные объединены с БД")
-                    else:
-                        await asyncio.sleep(max(0, POSTGRES_RECONNECT_INTERVAL_SEC - POSTGRES_HEALTHCHECK_INTERVAL_SEC))
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    logger.exception("PostgreSQL reconnect worker error: %s", type(exc).__name__)
-                    await asyncio.sleep(POSTGRES_RECONNECT_INTERVAL_SEC)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("PostgreSQL connection monitor loop error")
-            await asyncio.sleep(POSTGRES_HEALTHCHECK_INTERVAL_SEC)
+    _POSTGRES_POOL = pool
 
 
 async def _close_postgres_cache() -> None:
