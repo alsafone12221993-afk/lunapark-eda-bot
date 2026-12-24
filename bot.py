@@ -31,6 +31,7 @@ from fleet.postgres import diagnose_postgres_network
 from fleet.postgres_store import persist_fleet_cache
 from fleet.postgres_recovery import migrate_legacy_fleet_cache, replay_local_fleet_cache
 from fleet.sync_queue import refresh_roster, claim_sync_job, finish_sync_job
+from fleet.postgres_lifecycle import initialize_postgres_cache, close_postgres_cache
 from fleet.postgres_ledgers import (
     persist_courier_orders,
     persist_courier_transactions,
@@ -709,96 +710,30 @@ async def _sync_local_fleet_cache_to_postgres() -> None:
     )
 
 async def _init_postgres_cache_impl() -> bool:
-    global _POSTGRES_POOL
-    if _POSTGRES_POOL is not None:
-        return True
-    if not DATABASE_URL:
-        logger.warning("DATABASE_URL не задан: PostgreSQL отключён, используется локальный JSON-кэш")
-        _load_fleet_response_cache()
-        return False
-    network_ok, network_stage = await _diagnose_postgres_network()
-    if not network_ok:
-        logger.error(
-            "PostgreSQL: соединение остановлено на сетевом этапе (%s); "
-            "проверь адрес/порт и сетевой доступ Bothost. Продолжаем с JSON-кэшем",
-            network_stage,
-        )
-        _load_fleet_response_cache()
-        return False
-
-    stage = "postgres_create_pool"
-    try:
-        logger.info("PostgreSQL: TCP доступен, проверяем SSL и авторизацию")
-        _POSTGRES_POOL = await asyncpg.create_pool(
-            dsn=DATABASE_URL,
-            min_size=1,
-            max_size=5,
-            command_timeout=15,
-            timeout=15,
-        )
-        stage = "postgres_schema"
-        async with _POSTGRES_POOL.acquire() as conn:
-            await conn.execute(
-                """CREATE TABLE IF NOT EXISTS bot_state (
-                    state_key TEXT PRIMARY KEY,
-                    payload JSONB NOT NULL,
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                )"""
-            )
-            for ddl_statement in FLEET_RELIABILITY_DDL:
-                await conn.execute(ddl_statement)
-            stored = await conn.fetchval(
-                "SELECT payload::text FROM bot_state WHERE state_key = $1",
-                _POSTGRES_CACHE_KEY,
-            )
-        stage = "postgres_restore_cache"
-        if stored:
-            database_snapshot = json.loads(stored)
-            # Read immediately before merge so writes made during the reconnect attempt are included.
-            local_snapshot = _read_json(FLEET_CACHE_FILE, {})
-            merged_snapshot = _merge_fleet_cache_payloads(database_snapshot, local_snapshot)
-            _write_json(FLEET_CACHE_FILE, merged_snapshot)
-            logger.info(
-                "PostgreSQL: восстановлен Fleet cache из базы; локальный резерв объединён "
-                "(database_keys=%s local_keys=%s)",
-                len(database_snapshot) if isinstance(database_snapshot, dict) else 0,
-                len(local_snapshot) if isinstance(local_snapshot, dict) else 0,
-            )
-        else:
-            logger.info("PostgreSQL: сохранённая копия Fleet cache не найдена; выполняется первичная миграция JSON")
-            await _persist_fleet_cache_to_postgres()
-        # Важно: загружаем глобальные кэши только после восстановления БД.
-        for cache in (
-            INCOME_CACHE,
-            DRIVER_FINES_CACHE,
-            DRIVER_TRANSACTIONS_CACHE,
-            PARK_TRANSACTIONS_CACHE,
-            PARK_ORDERS_CACHE,
-            DRIVER_MONTH_ORDERS_CACHE,
-            MONTHLY_COURIER_SUMMARIES,
-            FLEET_SYNC_STATE_CACHE,
-        ):
-            cache.clear()
-        ADMIN_ORDERS_CACHE["ts"] = 0.0
-        ADMIN_ORDERS_CACHE["data"] = None
-        _load_fleet_response_cache()
-        stage = "postgres_legacy_migration"
-        await _migrate_legacy_fleet_cache_to_postgres()
-        stage = "postgres_local_recovery_merge"
-        await _sync_local_fleet_cache_to_postgres()
-        return True
-    except Exception as exc:
-        logger.error(
-            "PostgreSQL: ошибка на этапе %s (%s); продолжаем с JSON-кэшем",
-            stage, type(exc).__name__,
-        )
-        logger.debug("PostgreSQL traceback", exc_info=True)
-        if _POSTGRES_POOL is not None:
-            await _POSTGRES_POOL.close()
-            _POSTGRES_POOL = None
-        _load_fleet_response_cache()
-        return False
-
+    return await initialize_postgres_cache(
+        get_pool=lambda: _POSTGRES_POOL,
+        set_pool=_set_postgres_pool,
+        database_url=DATABASE_URL,
+        diagnose_network=_diagnose_postgres_network,
+        create_pool=asyncpg.create_pool,
+        schema_ddl=FLEET_RELIABILITY_DDL,
+        cache_key=_POSTGRES_CACHE_KEY,
+        read_json=_read_json,
+        write_json=_write_json,
+        cache_file=FLEET_CACHE_FILE,
+        merge_payloads=_merge_fleet_cache_payloads,
+        clear_caches=[
+            INCOME_CACHE, DRIVER_FINES_CACHE, DRIVER_TRANSACTIONS_CACHE,
+            PARK_TRANSACTIONS_CACHE, PARK_ORDERS_CACHE, DRIVER_MONTH_ORDERS_CACHE,
+            MONTHLY_COURIER_SUMMARIES, FLEET_SYNC_STATE_CACHE,
+        ],
+        reset_admin_cache=lambda: ADMIN_ORDERS_CACHE.update({"ts": 0.0, "data": None}),
+        load_cache=_load_fleet_response_cache,
+        persist_cache=_persist_fleet_cache_to_postgres,
+        migrate_legacy=_migrate_legacy_fleet_cache_to_postgres,
+        replay_local=_sync_local_fleet_cache_to_postgres,
+        logger=logger,
+    )
 
 async def _init_postgres_cache() -> bool:
     async with _POSTGRES_INIT_LOCK:
@@ -1262,16 +1197,11 @@ def _set_postgres_pool(pool) -> None:
 
 
 async def _close_postgres_cache() -> None:
-    global _POSTGRES_POOL
-    if _POSTGRES_POOL is not None:
-        await _persist_fleet_cache_to_postgres()
-        await _POSTGRES_POOL.close()
-        _POSTGRES_POOL = None
-
-
-# Fleet HTTP connection pooling and lifecycle are isolated from bot handlers.
-_FLEET_HTTP_CLIENT = FleetHttpClient(logger=logging.getLogger(__name__))
-
+    await close_postgres_cache(
+        get_pool=lambda: _POSTGRES_POOL,
+        set_pool=_set_postgres_pool,
+        persist_cache=_persist_fleet_cache_to_postgres,
+    )
 
 async def _get_fleet_http_session(fallback: aiohttp.ClientSession | None = None) -> aiohttp.ClientSession:
     return await _FLEET_HTTP_CLIENT.get_session(fallback)
