@@ -93,7 +93,10 @@ class GoogleSheetsStore:
 
     @staticmethod
     def _range_path(range_name: str) -> str:
-        return quote(range_name, safe="!:
+        return quote(range_name, safe="")
+
+    @staticmethod
+    def _service_account_info(raw: str) -> dict[str, Any]:
         text = raw.strip()
         if not text:
             raise GoogleSheetsError("GOOGLE_SERVICE_ACCOUNT_JSON не задан")
