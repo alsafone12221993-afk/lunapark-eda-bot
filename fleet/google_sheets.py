@@ -442,6 +442,3 @@ class GoogleSheetsStore:
             await self.session.close()
         self.session = None
         self._ready = False
-")
-
-    @staticmethod
