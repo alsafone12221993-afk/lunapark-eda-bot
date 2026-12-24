@@ -1054,6 +1054,24 @@ def _sheets_order_rows(
             order_id = "hash:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
         created_at = str(order.get("created_at") or order.get("booked_at") or "")
         ended_at = str(order.get("ended_at") or order.get("updated_at") or "")
+        distance_km = _extract_order_distance_km(order)
+        distance_source = "api"
+        if distance_km <= 0:
+            distance_km = _estimate_order_distance_km(order)
+            distance_source = "estimated" if distance_km > 0 else "missing"
+        payload = dict(order)
+        payload["_lunapark_distance_source"] = distance_source
+        payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
+        if len(payload_json) > 45000:
+            payload_json = json.dumps({
+                "id": order_id,
+                "payload_truncated": True,
+                "original_size": len(payload_json),
+                "available_fields": sorted(str(key) for key in order.keys())[:100],
+                "status": str(order.get("status") or ""),
+                "created_at": created_at,
+                "ended_at": ended_at,
+            }, ensure_ascii=False, separators=(",", ":"))
         rows.append([
             f"{park_id}:{order_id}",
             park_id,
@@ -1063,9 +1081,9 @@ def _sheets_order_rows(
             ended_at,
             str(order.get("status") or ""),
             round(_extract_order_price(order), 2),
-            round(_extract_order_distance_km(order), 3),
+            round(distance_km, 3),
             str(transport_type or "Курьер"),
-            json.dumps(order, ensure_ascii=False, separators=(",", ":"), default=str),
+            payload_json,
             stamp,
         ])
     return rows
@@ -1083,9 +1101,14 @@ def _sheets_monthly_row(
         item for item in orders
         if isinstance(item, dict) and _is_completed_order_status(str(item.get("status") or "complete"))
     ]
-    distances = [_extract_order_distance_km(item) for item in completed]
+    direct_distances = [_extract_order_distance_km(item) for item in completed]
+    distances = [
+        direct if direct > 0 else _estimate_order_distance_km(item)
+        for item, direct in zip(completed, direct_distances)
+    ]
     distance_total = sum(value for value in distances if value > 0)
     missing = sum(1 for value in distances if value <= 0)
+    estimated = sum(1 for direct, value in zip(direct_distances, distances) if direct <= 0 and value > 0)
     order_amount = sum(_extract_order_price(item) for item in completed)
     transport = str(transport_type or "Курьер")
     stamp = datetime.now(timezone.utc).isoformat()
@@ -1099,7 +1122,7 @@ def _sheets_monthly_row(
         "",
         round(distance_total, 2),
         missing,
-        0,
+        estimated,
         transport,
         _courier_distance_verb(transport),
         True,
@@ -9955,7 +9978,7 @@ async def handle_miniapp_monthly_history(request: web.Request) -> web.Response:
                 FROM fleet_courier_monthly_summaries
                 WHERE park_id=$1 AND driver_id=$2
                 ORDER BY month DESC
-                LIMIT 24
+                LIMIT 120
                 """,
                 str(park["park_id"]), str(driver["id"]),
             )
@@ -9999,7 +10022,7 @@ async def handle_miniapp_monthly_history(request: web.Request) -> web.Response:
             records.sort(key=lambda item: item["month"], reverse=True)
 
         return web.json_response(
-            {"ok": True, "months": records[:24]},
+            {"ok": True, "months": records[:120]},
             headers={"Cache-Control": "no-store"},
         )
     except MiniAppRequestError as exc:
