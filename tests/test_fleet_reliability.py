@@ -8,6 +8,32 @@ os.environ.setdefault(
 )
 
 import bot
+from fleet.reliability import FleetCircuitBreaker
+
+
+class FleetReliabilityModuleTests(unittest.TestCase):
+    def test_module_circuit_breaker_opens_and_recovers(self):
+        breaker = FleetCircuitBreaker(
+            failure_threshold=3,
+            cooldown_sec=15,
+            max_cooldown_sec=60,
+            alert_cooldown_sec=300,
+        )
+        for _ in range(3):
+            breaker.failure("orders", "unit-test")
+        opened, remaining = breaker.is_open("orders")
+        self.assertTrue(opened)
+        self.assertGreater(remaining, 0)
+        breaker.success("orders")
+        opened, remaining = breaker.is_open("orders")
+        self.assertFalse(opened)
+        self.assertEqual(remaining, 0)
+
+    def test_module_keeps_groups_isolated(self):
+        breaker = FleetCircuitBreaker()
+        breaker.failure("orders", "unit-test")
+        self.assertEqual(breaker.state["orders"]["failures"], 1)
+        self.assertNotIn("transactions", breaker.state)
 
 
 class FleetReliabilityTests(unittest.TestCase):
