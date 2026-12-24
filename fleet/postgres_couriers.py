@@ -10,10 +10,6 @@ async def persist_courier_snapshot(*, pool, monthly_summaries, safe_float, park,
     _POSTGRES_POOL = pool
     MONTHLY_COURIER_SUMMARIES = monthly_summaries
     _safe_float = safe_float
-    driver: dict[str, Any],
-    telegram_id: str = "",
-    last_seen_at: datetime | None = None,
-) -> None:
     if _POSTGRES_POOL is None:
         return
     park_id = str(park.get("park_id") or "")
@@ -101,10 +97,6 @@ async def persist_courier_snapshot(*, pool, monthly_summaries, safe_float, park,
 
 async def merge_order_distances(*, pool, park, driver_id, orders, known_distances) -> None:
     _POSTGRES_POOL = pool
-    driver_id: str,
-    orders: list[dict[str, Any]],
-    known_distances: dict[str, Any],
-) -> None:
     if _POSTGRES_POOL is None:
         return
     order_ids = [str(order.get("id") or "").strip() for order in orders if order.get("id")]
@@ -132,8 +124,6 @@ async def hydrate_courier_cache(*, pool, park, driver_id, transactions_cache, mo
     DRIVER_MONTH_ORDERS_CACHE = month_orders_cache
     MONTHLY_COURIER_SUMMARIES = monthly_summaries
     MSK_TZ = msk_tz
-    driver_id: str,
-) -> None:
     if _POSTGRES_POOL is None:
         return
     park_id = str(park["park_id"])
@@ -274,8 +264,6 @@ async def persist_monthly_summaries(*, pool, monthly_summaries, safe_float, park
     _POSTGRES_POOL = pool
     MONTHLY_COURIER_SUMMARIES = monthly_summaries
     _safe_float = safe_float
-    driver_id: str,
-) -> None:
     if _POSTGRES_POOL is None:
         return
     prefix = f"{park_id}:{driver_id}:"
