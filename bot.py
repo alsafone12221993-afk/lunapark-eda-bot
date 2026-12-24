@@ -30,6 +30,7 @@ from fleet.schema import FLEET_SCHEMA_DDL
 from fleet.postgres import diagnose_postgres_network
 from fleet.postgres_store import persist_fleet_cache
 from fleet.postgres_recovery import migrate_legacy_fleet_cache, replay_local_fleet_cache
+from fleet.sync_queue import refresh_roster, claim_sync_job, finish_sync_job
 from fleet.postgres_ledgers import (
     persist_courier_orders,
     persist_courier_transactions,
@@ -851,192 +852,41 @@ def _linked_couriers_from_users() -> list[dict[str, Any]]:
 
 async def _refresh_fleet_courier_roster(force: bool = False) -> None:
     global _FLEET_SYNC_LAST_ROSTER_REFRESH
-    now_mono = time.monotonic()
-    if not force and now_mono - _FLEET_SYNC_LAST_ROSTER_REFRESH < FLEET_SYNC_ROSTER_REFRESH_SEC:
-        return
-    async with _FLEET_SYNC_ROSTER_LOCK:
-        now_mono = time.monotonic()
-        if not force and now_mono - _FLEET_SYNC_LAST_ROSTER_REFRESH < FLEET_SYNC_ROSTER_REFRESH_SEC:
-            return
-        couriers = _linked_couriers_from_users()
-        if _POSTGRES_POOL is not None:
-            rows = [
-                (
-                    item["park_id"], item["driver_id"], item["telegram_id"],
-                    item["phone"], item["work_status"], item["last_seen_at"],
-                )
-                for item in couriers
-            ]
-            if rows:
-                async with _POSTGRES_POOL.acquire() as conn:
-                    await conn.executemany(
-                        """
-                        INSERT INTO fleet_courier_sync_state
-                            (park_id, driver_id, telegram_id, phone, work_status, last_seen_at)
-                        VALUES ($1, $2, $3, $4, $5, $6)
-                        ON CONFLICT (park_id, driver_id) DO UPDATE SET
-                            telegram_id = EXCLUDED.telegram_id,
-                            phone = EXCLUDED.phone,
-                            work_status = COALESCE(NULLIF(EXCLUDED.work_status, ''), fleet_courier_sync_state.work_status),
-                            next_sync_at = CASE
-                                WHEN EXCLUDED.last_seen_at IS DISTINCT FROM fleet_courier_sync_state.last_seen_at
-                                THEN LEAST(fleet_courier_sync_state.next_sync_at, NOW())
-                                ELSE fleet_courier_sync_state.next_sync_at
-                            END,
-                            last_seen_at = EXCLUDED.last_seen_at,
-                            updated_at = NOW()
-                        """,
-                        rows,
-                    )
-        else:
-            now_ts = time.time()
-            for item in couriers:
-                key = f"{item['park_id']}:{item['driver_id']}"
-                state = FLEET_SYNC_STATE_CACHE.get(key)
-                if not isinstance(state, dict):
-                    state = {
-                        "next_sync_at": 0.0,
-                        "lease_until": 0.0,
-                        "fail_count": 0,
-                        "last_sync_at": 0.0,
-                    }
-                old_seen = _fleet_parse_iso(state.get("last_seen_at"))
-                new_seen = item.get("last_seen_at")
-                if new_seen and (old_seen is None or new_seen > old_seen):
-                    state["next_sync_at"] = min(float(state.get("next_sync_at") or now_ts), now_ts)
-                state.update({
-                    "park_id": item["park_id"],
-                    "driver_id": item["driver_id"],
-                    "telegram_id": item["telegram_id"],
-                    "phone": item["phone"],
-                    "work_status": item["work_status"] or state.get("work_status", ""),
-                    "last_seen_at": new_seen.isoformat() if new_seen else None,
-                })
-                FLEET_SYNC_STATE_CACHE[key] = state
-            _save_fleet_response_cache()
-        _FLEET_SYNC_LAST_ROSTER_REFRESH = now_mono
-        logger.info(
-            "Fleet sync roster: linked_couriers=%s storage=%s",
-            len(couriers), "postgres" if _POSTGRES_POOL is not None else "local_json",
-        )
-
+    if force:
+        _FLEET_SYNC_LAST_ROSTER_REFRESH = 0.0
+    _FLEET_SYNC_LAST_ROSTER_REFRESH = await refresh_roster(
+        pool=_POSTGRES_POOL,
+        couriers=_linked_couriers_from_users(),
+        state_cache=FLEET_SYNC_STATE_CACHE,
+        lock=_FLEET_SYNC_ROSTER_LOCK,
+        last_refresh=_FLEET_SYNC_LAST_ROSTER_REFRESH,
+        interval_sec=FLEET_SYNC_ROSTER_REFRESH_SEC,
+        parse_iso=_fleet_parse_iso,
+        save_cache=_save_fleet_response_cache,
+        logger=logger,
+    )
 
 async def _claim_fleet_sync_job() -> dict[str, Any] | None:
-    if _POSTGRES_POOL is not None:
-        async with _POSTGRES_POOL.acquire() as conn:
-            row = await conn.fetchrow(
-                """
-                WITH candidate AS (
-                    SELECT park_id, driver_id
-                    FROM fleet_courier_sync_state
-                    WHERE next_sync_at <= NOW()
-                      AND (lease_until IS NULL OR lease_until < NOW())
-                    ORDER BY
-                        CASE WHEN last_seen_at >= NOW() - INTERVAL '2 hours' THEN 0 ELSE 1 END,
-                        next_sync_at ASC
-                    LIMIT 1
-                    FOR UPDATE SKIP LOCKED
-                )
-                UPDATE fleet_courier_sync_state AS state
-                SET lease_until = NOW() + ($1 * INTERVAL '1 second'),
-                    updated_at = NOW()
-                FROM candidate
-                WHERE state.park_id = candidate.park_id
-                  AND state.driver_id = candidate.driver_id
-                RETURNING state.*
-                """,
-                FLEET_SYNC_LEASE_SEC,
-            )
-            return dict(row) if row else None
-
-    async with _FLEET_SYNC_LOCAL_CLAIM_LOCK:
-        now_ts = time.time()
-        due: list[tuple[int, float, str, dict[str, Any]]] = []
-        for key, state in FLEET_SYNC_STATE_CACHE.items():
-            if not isinstance(state, dict):
-                continue
-            if float(state.get("next_sync_at") or 0) > now_ts:
-                continue
-            if float(state.get("lease_until") or 0) > now_ts:
-                continue
-            last_seen = _fleet_parse_iso(state.get("last_seen_at"))
-            recent = bool(last_seen and (datetime.now(timezone.utc) - last_seen).total_seconds() <= 7200)
-            due.append((0 if recent else 1, float(state.get("next_sync_at") or 0), key, state))
-        if not due:
-            return None
-        due.sort(key=lambda item: (item[0], item[1]))
-        _, _, key, state = due[0]
-        state["lease_until"] = now_ts + FLEET_SYNC_LEASE_SEC
-        _save_fleet_response_cache()
-        return dict(state, _cache_key=key)
-
+    return await claim_sync_job(
+        pool=_POSTGRES_POOL,
+        state_cache=FLEET_SYNC_STATE_CACHE,
+        lock=_FLEET_SYNC_LOCAL_CLAIM_LOCK,
+        lease_sec=FLEET_SYNC_LEASE_SEC,
+        parse_iso=_fleet_parse_iso,
+        save_cache=_save_fleet_response_cache,
+    )
 
 async def _finish_fleet_sync_job(job: dict[str, Any], success: bool, error: str = "") -> None:
-    park_id = str(job.get("park_id") or "")
-    driver_id = str(job.get("driver_id") or "")
-    if not park_id or not driver_id:
-        return
-    if _POSTGRES_POOL is not None:
-        async with _POSTGRES_POOL.acquire() as conn:
-            if success:
-                await conn.execute(
-                    """
-                    UPDATE fleet_courier_sync_state
-                    SET last_sync_at = NOW(), fail_count = 0, last_error = NULL,
-                        lease_until = NULL,
-                        next_sync_at = NOW() + (
-                            CASE
-                                WHEN last_seen_at >= NOW() - INTERVAL '2 hours'
-                                  OR LOWER(COALESCE(work_status, '')) IN ('working', 'работает')
-                                THEN $3 ELSE $4
-                            END * INTERVAL '1 second'
-                        ),
-                        updated_at = NOW()
-                    WHERE park_id = $1 AND driver_id = $2
-                    """,
-                    park_id, driver_id,
-                    int(FLEET_SYNC_ACTIVE_INTERVAL_SEC * random.uniform(0.9, 1.1)),
-                    int(FLEET_SYNC_IDLE_INTERVAL_SEC * random.uniform(0.9, 1.1)),
-                )
-            else:
-                current_fail_count = await conn.fetchval(
-                    "SELECT fail_count FROM fleet_courier_sync_state WHERE park_id=$1 AND driver_id=$2",
-                    park_id, driver_id,
-                )
-                fail_count = int(current_fail_count or 0) + 1
-                delay = min(6 * 3600, 300 * (2 ** min(fail_count - 1, 6))) + random.uniform(0, 60)
-                await conn.execute(
-                    """
-                    UPDATE fleet_courier_sync_state
-                    SET fail_count = $3, last_error = $4, lease_until = NULL,
-                        next_sync_at = NOW() + ($5 * INTERVAL '1 second'),
-                        updated_at = NOW()
-                    WHERE park_id = $1 AND driver_id = $2
-                    """,
-                    park_id, driver_id, fail_count, str(error)[:300], int(delay),
-                )
-        return
-
-    cache_key = str(job.get("_cache_key") or f"{park_id}:{driver_id}")
-    state = FLEET_SYNC_STATE_CACHE.setdefault(cache_key, dict(job))
-    state["lease_until"] = 0.0
-    if success:
-        state["last_sync_at"] = time.time()
-        state["fail_count"] = 0
-        state["last_error"] = ""
-        last_seen = _fleet_parse_iso(state.get("last_seen_at"))
-        recent = bool(last_seen and (datetime.now(timezone.utc) - last_seen).total_seconds() <= 7200)
-        interval = FLEET_SYNC_ACTIVE_INTERVAL_SEC if recent or str(state.get("work_status") or "").lower() in ("working", "работает") else FLEET_SYNC_IDLE_INTERVAL_SEC
-        state["next_sync_at"] = time.time() + int(interval * random.uniform(0.9, 1.1))
-    else:
-        fail_count = int(state.get("fail_count") or 0) + 1
-        delay = min(6 * 3600, 300 * (2 ** min(fail_count - 1, 6))) + random.uniform(0, 60)
-        state["fail_count"] = fail_count
-        state["last_error"] = str(error)[:300]
-        state["next_sync_at"] = time.time() + delay
-    FLEET_SYNC_STATE_CACHE[cache_key] = state
-    _save_fleet_response_cache()
-
+    await finish_sync_job(
+        pool=_POSTGRES_POOL,
+        state_cache=FLEET_SYNC_STATE_CACHE,
+        job=job,
+        success=success,
+        error=error,
+        active_interval=FLEET_SYNC_ACTIVE_INTERVAL_SEC,
+        idle_interval=FLEET_SYNC_IDLE_INTERVAL_SEC,
+        save_cache=_save_fleet_response_cache,
+    )
 
 async def _persist_courier_orders_to_postgres(
     park: dict[str, str],
