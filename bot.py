@@ -669,7 +669,7 @@ POSTGRES_RECONNECT_INTERVAL_SEC = max(15, int(os.getenv("POSTGRES_RECONNECT_INTE
 # Google Sheets is an optional durable ledger for courier profiles and orders.
 GOOGLE_SHEETS_ENABLED = os.getenv("GOOGLE_SHEETS_ENABLED", "0").strip().lower() in ("1", "true", "yes", "on")
 GOOGLE_SPREADSHEET_ID = os.getenv("GOOGLE_SPREADSHEET_ID", "").strip()
-GOOGLE_SERVICE_ACCOUNT_JSON = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+GOOGLE_APPS_SCRIPT_URL = os.getenv("GOOGLE_APPS_SCRIPT_URL", "").strip()\nGOOGLE_APPS_SCRIPT_SECRET = os.getenv("GOOGLE_APPS_SCRIPT_SECRET", "").strip()
 GOOGLE_SHEETS_BATCH_SIZE = max(1, min(500, int(os.getenv("GOOGLE_SHEETS_BATCH_SIZE", "150"))))
 GOOGLE_SHEETS_FLUSH_INTERVAL_SEC = max(10, int(os.getenv("GOOGLE_SHEETS_FLUSH_INTERVAL_SEC", "30")))
 GOOGLE_SHEETS_HISTORY_INTERVAL_SEC = max(10, int(os.getenv("GOOGLE_SHEETS_HISTORY_INTERVAL_SEC", "20")))
@@ -1246,14 +1246,15 @@ async def _init_google_sheets() -> bool:
     global _GOOGLE_SHEETS_STORE, _SHEETS_HISTORY_STATE_CACHE
     if not GOOGLE_SHEETS_ENABLED:
         return False
-    if not GOOGLE_SPREADSHEET_ID or not GOOGLE_SERVICE_ACCOUNT_JSON:
+    if not GOOGLE_APPS_SCRIPT_URL or not GOOGLE_APPS_SCRIPT_SECRET:
         logger.error(
-            "Google Sheets включён, но отсутствуют GOOGLE_SPREADSHEET_ID и/или GOOGLE_SERVICE_ACCOUNT_JSON"
+            "Google Sheets включён, но отсутствуют GOOGLE_APPS_SCRIPT_URL и/или GOOGLE_APPS_SCRIPT_SECRET"
         )
         return False
     store = GoogleSheetsStore(
         spreadsheet_id=GOOGLE_SPREADSHEET_ID,
-        service_account_json=GOOGLE_SERVICE_ACCOUNT_JSON,
+        apps_script_url=GOOGLE_APPS_SCRIPT_URL,
+        apps_script_secret=GOOGLE_APPS_SCRIPT_SECRET,
         outbox_path=_data_file("google_sheets_outbox.json"),
         request_timeout_sec=GOOGLE_SHEETS_REQUEST_TIMEOUT_SEC,
         batch_size=GOOGLE_SHEETS_BATCH_SIZE,
