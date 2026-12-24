@@ -167,6 +167,16 @@ class RepositoryContracts(unittest.TestCase):
         self.assertIn("FLEET_RELIABILITY_DDL = FLEET_SCHEMA_DDL", self.bot)
         self.assertIn("from fleet.schema import FLEET_SCHEMA_DDL", self.bot)
 
+
+    def test_fleet_postgres_diagnostics_are_extracted_and_wired(self):
+        postgres_path = ROOT / "fleet" / "postgres.py"
+        self.assertTrue(postgres_path.is_file())
+        postgres = postgres_path.read_text(encoding="utf-8")
+        self.assertIn("async def diagnose_postgres_network(database_url: str, logger)", postgres)
+        self.assertIn("urllib.parse.urlsplit(database_url)", postgres)
+        self.assertIn("return await diagnose_postgres_network(DATABASE_URL, logger)", self.bot)
+        self.assertIn("from fleet.postgres import diagnose_postgres_network", self.bot)
+
     def test_per_courier_fleet_endpoints(self):
         self.assertIn("_fetch_driver_profile_by_id", self.bot)
         self.assertIn("/v2/parks/driver-profiles/transactions/list", self.bot)
