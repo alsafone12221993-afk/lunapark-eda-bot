@@ -32,6 +32,7 @@ from fleet.postgres_store import persist_fleet_cache
 from fleet.postgres_recovery import migrate_legacy_fleet_cache, replay_local_fleet_cache
 from fleet.sync_queue import refresh_roster, claim_sync_job, finish_sync_job
 from fleet.postgres_lifecycle import initialize_postgres_cache, close_postgres_cache
+from fleet.sync_worker import fleet_courier_sync_worker as run_fleet_courier_sync_worker
 from fleet.postgres_ledgers import (
     persist_courier_orders,
     persist_courier_transactions,
@@ -10154,60 +10155,17 @@ async def _sync_one_registered_courier(job: dict[str, Any]) -> dict[str, Any]:
 
 
 async def fleet_courier_sync_worker(worker_number: int) -> None:
-    logger.info(
-        "Fleet background sync worker started: worker=%s postgres=%s active_interval=%ss idle_interval=%ss",
+    await run_fleet_courier_sync_worker(
         worker_number,
-        _POSTGRES_POOL is not None,
-        FLEET_SYNC_ACTIVE_INTERVAL_SEC,
-        FLEET_SYNC_IDLE_INTERVAL_SEC,
+        postgres_enabled=lambda: _POSTGRES_POOL is not None,
+        active_interval=FLEET_SYNC_ACTIVE_INTERVAL_SEC,
+        idle_interval=FLEET_SYNC_IDLE_INTERVAL_SEC,
+        refresh_roster=_refresh_fleet_courier_roster,
+        claim_job=_claim_fleet_sync_job,
+        sync_one=_sync_one_registered_courier,
+        finish_job=_finish_fleet_sync_job,
+        logger=logger,
     )
-    while True:
-        try:
-            await _refresh_fleet_courier_roster()
-            job = await _claim_fleet_sync_job()
-            if not job:
-                await asyncio.sleep(8)
-                continue
-            park_id = str(job.get("park_id") or "")
-            driver_id = str(job.get("driver_id") or "")
-            try:
-                result = await _sync_one_registered_courier(job)
-                fully_synced = bool(result["income_ok"] and result["orders_ok"])
-                if fully_synced:
-                    await _finish_fleet_sync_job(job, True)
-                    logger.info(
-                        "Fleet background sync OK: worker=%s driver=%s income=%s orders=%s transactions=%s cached_orders=%s",
-                        worker_number, result["driver_id"], result["income_ok"],
-                        result["orders_ok"], result["transactions"], result["orders"],
-                    )
-                else:
-                    partial_error = (
-                        "partial sync: "
-                        + ("" if result["income_ok"] else "transactions_unavailable ")
-                        + ("" if result["orders_ok"] else "orders_unavailable")
-                    ).strip()
-                    # Keep the successful partial snapshot, but do not reset the failure
-                    # counter or mark this as a fully successful courier sync.
-                    await _finish_fleet_sync_job(job, False, partial_error)
-                    logger.warning(
-                        "Fleet background sync partial: worker=%s driver=%s income=%s orders=%s; retry scheduled with backoff",
-                        worker_number, driver_id, result["income_ok"], result["orders_ok"],
-                    )
-            except asyncio.CancelledError:
-                await _finish_fleet_sync_job(job, False, "worker_cancelled")
-                raise
-            except Exception as exc:
-                await _finish_fleet_sync_job(job, False, f"{type(exc).__name__}: {exc}")
-                logger.warning(
-                    "Fleet background sync failed: worker=%s park=%s driver=%s error=%s",
-                    worker_number, park_id, driver_id, type(exc).__name__,
-                )
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("Fleet background sync worker loop error: worker=%s", worker_number)
-            await asyncio.sleep(10)
-
 
 async def build_fleet_sync_status_text() -> str:
     lines = [
