@@ -102,6 +102,18 @@ class RepositoryContracts(unittest.TestCase):
         self.assertIn("await fleet_retry_sleep(delay, attempt, respect_retry_after)", self.bot)
         self.assertIn("from fleet.retry import fleet_retry_sleep", self.bot)
 
+
+    def test_fleet_metrics_worker_is_extracted_and_wired(self):
+        metrics_path = ROOT / "fleet" / "metrics.py"
+        self.assertTrue(metrics_path.is_file())
+        metrics = metrics_path.read_text(encoding="utf-8")
+        self.assertIn("async def fleet_metrics_worker(", metrics)
+        self.assertIn("async with metrics_lock:", metrics)
+        self.assertIn("request_metrics.items()", metrics)
+        self.assertIn("await asyncio.sleep(interval_sec)", metrics)
+        self.assertIn("await run_fleet_metrics_worker(", self.bot)
+        self.assertIn("from fleet.metrics import fleet_metrics_worker as run_fleet_metrics_worker", self.bot)
+
     def test_per_courier_fleet_endpoints(self):
         self.assertIn("_fetch_driver_profile_by_id", self.bot)
         self.assertIn("/v2/parks/driver-profiles/transactions/list", self.bot)
