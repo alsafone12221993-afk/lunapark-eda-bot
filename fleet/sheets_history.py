@@ -9,7 +9,8 @@ from typing import Any, Awaitable, Callable
 
 def _month_start(raw: str) -> datetime:
     parsed = datetime.strptime(raw, "%Y-%m")
-    return parsed.replace(tzinfo=timezone.utc)
+    # Fleet order windows in this project are defined by Moscow calendar months.
+    return parsed.replace(tzinfo=timezone(timedelta(hours=3)))
 
 
 def _next_month(value: datetime) -> datetime:
@@ -93,6 +94,7 @@ async def sheets_history_import_worker(
                         "start_month": start_month,
                         "next_month": start_month,
                         "status": "pending",
+                        "transport_type": str(profile.get("category") or profile.get("transport_hint") or "Курьер"),
                         "months_completed": 0,
                         "last_error": "",
                     }
@@ -129,7 +131,7 @@ async def sheets_history_import_worker(
 
                 try:
                     orders = await fetch_orders(session, park, driver_id, month_from, month_to)
-                    transport_type = str(courier.get("transport_type") or courier.get("work_status") or "Курьер")
+                    transport_type = str(state.get("transport_type") or courier.get("transport_type") or "Курьер")
                     order_rows = build_order_rows(park, driver_id, orders, transport_type)
                     monthly_row = build_monthly_row(park, driver_id, next_month, orders, transport_type)
 
