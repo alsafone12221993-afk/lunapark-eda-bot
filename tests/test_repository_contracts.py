@@ -219,6 +219,10 @@ class RepositoryContracts(unittest.TestCase):
 
     def test_background_sync_and_database_tables(self):
         self.assertIn("fleet_courier_sync_worker", self.bot)
+        sync_module = (ROOT / "fleet" / "sync_courier.py").read_text(encoding="utf-8")
+        self.assertIn("async def sync_one_registered_courier(", sync_module)
+        self.assertIn("await sync_one_registered_courier(", self.bot)
+        self.assertIn("from fleet.sync_courier import", self.bot)
         self.assertIn("fleet_courier_sync_state", self.bot)
         self.assertIn("fleet_courier_monthly_summaries", self.bot)
         self.assertIn("LIMIT 1 FOR UPDATE SKIP LOCKED", (ROOT / "fleet" / "sync_queue.py").read_text(encoding="utf-8"))
