@@ -25,6 +25,7 @@ from fleet.limits import fleet_request_group, fleet_semaphore_for_path
 from fleet.client import post_fleet_with_retry
 from fleet.retry import fleet_retry_sleep
 from fleet.metrics import fleet_metrics_worker as run_fleet_metrics_worker
+from fleet.auth import yandex_headers
 
 # ================= КОНФИГУРАЦИЯ =================
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
