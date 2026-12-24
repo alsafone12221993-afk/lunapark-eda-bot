@@ -22,6 +22,7 @@ from aiohttp import web
 from fleet.reliability import FleetCircuitBreaker
 from fleet.http import FleetHttpClient
 from fleet.limits import fleet_request_group, fleet_semaphore_for_path
+from fleet.client import post_fleet_with_retry
 
 # ================= КОНФИГУРАЦИЯ =================
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
