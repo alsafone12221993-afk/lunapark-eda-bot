@@ -90,6 +90,18 @@ class RepositoryContracts(unittest.TestCase):
         self.assertIn("return await post_fleet_with_retry(", self.bot)
         self.assertIn("from fleet.client import post_fleet_with_retry", self.bot)
 
+
+    def test_fleet_retry_policy_is_extracted_and_wired(self):
+        retry_path = ROOT / "fleet" / "retry.py"
+        self.assertTrue(retry_path.is_file())
+        retry = retry_path.read_text(encoding="utf-8")
+        self.assertIn("async def fleet_retry_sleep(", retry)
+        self.assertIn("respect_retry_after", retry)
+        self.assertIn("random.uniform", retry)
+        self.assertIn("await asyncio.sleep(wait_seconds)", retry)
+        self.assertIn("await fleet_retry_sleep(delay, attempt, respect_retry_after)", self.bot)
+        self.assertIn("from fleet.retry import fleet_retry_sleep", self.bot)
+
     def test_per_courier_fleet_endpoints(self):
         self.assertIn("_fetch_driver_profile_by_id", self.bot)
         self.assertIn("/v2/parks/driver-profiles/transactions/list", self.bot)
