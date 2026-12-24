@@ -168,6 +168,18 @@ class RepositoryContracts(unittest.TestCase):
         self.assertIn("from fleet.schema import FLEET_SCHEMA_DDL", self.bot)
 
 
+    def test_fleet_postgres_ledgers_are_extracted_and_wired(self):
+        ledger_path = ROOT / "fleet" / "postgres_ledgers.py"
+        self.assertTrue(ledger_path.is_file())
+        ledgers = ledger_path.read_text(encoding="utf-8")
+        self.assertIn("async def persist_courier_orders(", ledgers)
+        self.assertIn("async def persist_courier_transactions(", ledgers)
+        self.assertIn("ON CONFLICT (park_id, driver_id, order_id)", ledgers)
+        self.assertIn("ON CONFLICT (park_id, driver_id, transaction_key)", ledgers)
+        self.assertIn("await persist_courier_orders(", self.bot)
+        self.assertIn("await persist_courier_transactions(", self.bot)
+        self.assertIn("from fleet.postgres_ledgers import", self.bot)
+
     def test_fleet_postgres_store_is_extracted_and_wired(self):
         store_path = ROOT / "fleet" / "postgres_store.py"
         self.assertTrue(store_path.is_file())
