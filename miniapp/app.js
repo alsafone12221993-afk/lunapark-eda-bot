@@ -146,6 +146,7 @@
     state.error = null;
     state.statsLoaded = false;
     state.statsLoading = false;
+    state.statsPending = false;
     state.statsError = null;
     render();
     try {
@@ -193,6 +194,7 @@
       }
       state.autoRefreshError = null;
     } catch (error) {
+      state.statsPending = false;
       state.statsError = error;
     } finally {
       state.statsLoading = false;
