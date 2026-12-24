@@ -5,6 +5,40 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 
 
+class FleetLimitsTests(unittest.TestCase):
+    def test_request_groups(self):
+        from fleet.limits import fleet_request_group
+
+        self.assertEqual(fleet_request_group("/v1/parks/orders/track"), "tracks")
+        self.assertEqual(fleet_request_group("/v2/parks/transactions/list"), "transactions")
+        self.assertEqual(fleet_request_group("/v2/parks/driver-profiles/transactions/list"), "transactions")
+        self.assertEqual(fleet_request_group("/v2/parks/orders/list"), "orders")
+        self.assertEqual(fleet_request_group("/v1/parks/driver-profiles/list"), "misc")
+
+    def test_semaphore_routing_reuses_injected_instances(self):
+        import asyncio
+        from fleet.limits import fleet_semaphore_for_path
+
+        semaphores = {
+            "tracks": asyncio.Semaphore(1),
+            "transactions": asyncio.Semaphore(2),
+            "orders": asyncio.Semaphore(3),
+            "misc": asyncio.Semaphore(4),
+        }
+        self.assertIs(
+            fleet_semaphore_for_path("/v1/parks/orders/track", **semaphores),
+            semaphores["tracks"],
+        )
+        self.assertIs(
+            fleet_semaphore_for_path("/v2/parks/orders/list", **semaphores),
+            semaphores["orders"],
+        )
+        self.assertIs(
+            fleet_semaphore_for_path("/unknown", **semaphores),
+            semaphores["misc"],
+        )
+
+
 class RepositoryContracts(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
