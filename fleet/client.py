@@ -10,7 +10,7 @@ from typing import Any
 import aiohttp
 
 
-async def _post_fleet_with_retry(
+async def post_fleet_with_retry(
     session: aiohttp.ClientSession,
     park: dict[str, str],
     path: str,
