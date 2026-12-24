@@ -141,6 +141,15 @@ class RepositoryContracts(unittest.TestCase):
         self.assertIn("return merge_fleet_cache_payloads(database_payload, local_payload)", self.bot)
         self.assertIn("from fleet.cache_utils import", self.bot)
 
+
+    def test_fleet_transaction_cache_key_is_extracted_and_wired(self):
+        cache_path = ROOT / "fleet" / "cache_utils.py"
+        cache = cache_path.read_text(encoding="utf-8")
+        self.assertIn("def transaction_cache_item_key(", cache)
+        self.assertIn("hashlib.sha256(raw.encode", cache)
+        self.assertIn("return transaction_cache_item_key(tx)", self.bot)
+        self.assertIn("    transaction_cache_item_key,", self.bot)
+
     def test_per_courier_fleet_endpoints(self):
         self.assertIn("_fetch_driver_profile_by_id", self.bot)
         self.assertIn("/v2/parks/driver-profiles/transactions/list", self.bot)
