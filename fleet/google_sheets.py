@@ -1,118 +1,59 @@
-"""Async Google Sheets storage with a durable local outbox.
+"""Google Apps Script-backed Google Sheets storage with a durable local outbox.
 
-Google Sheets is used as an external ledger for courier profiles, orders and
-monthly summaries. The outbox remains on the BotHost data volume, so transient
-Google API outages do not block Fleet synchronization or Telegram handlers.
+The Apps Script web app owns the spreadsheet and performs batched upserts.
+This adapter deliberately keeps the existing GoogleSheetsStore interface so
+the history importer and bot persistence hooks do not need a second rewrite.
 """
-
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import os
-import re
 import tempfile
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import urljoin
 
 import aiohttp
 
 
-SHEETS_API = "https://sheets.googleapis.com/v4/spreadsheets"
-SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
-
 HEADERS: dict[str, list[str]] = {
-    "COURIERS": [
-        "row_key", "park_id", "driver_id", "telegram_id", "phone",
-        "full_name", "city", "transport_type", "work_status", "balance_rub",
-        "last_seen_at", "last_synced_at", "payload_json",
-    ],
-    "ORDERS": [
-        "row_key", "park_id", "driver_id", "order_id", "created_at",
-        "ended_at", "status", "order_amount_rub", "distance_km",
-        "transport_type", "payload_json", "updated_at",
-    ],
-    "MONTHLY_STATS": [
-        "row_key", "park_id", "driver_id", "month", "orders_count",
-        "order_amount_rub", "earned_rub", "distance_km",
-        "distance_missing_orders", "distance_estimated_orders",
-        "transport_type", "distance_verb", "orders_collected",
-        "income_collected", "orders_stale", "income_stale", "updated_at",
-    ],
-    "SYNC_QUEUE": [
-        "row_key", "park_id", "driver_id", "telegram_id", "phone",
-        "work_status", "last_seen_at", "next_sync_at", "last_sync_at",
-        "lease_until", "fail_count", "last_error", "updated_at",
-    ],
-    "IMPORT_STATE": [
-        "row_key", "park_id", "driver_id", "start_month", "next_month",
-        "status", "months_completed", "last_error", "updated_at",
-    ],
-    "SYNC_LOG": [
-        "timestamp", "park_id", "driver_id", "operation", "result",
-        "records_count", "duration_ms", "details",
-    ],
-}
-
-COLUMN_END = {
-    name: chr(ord("A") + len(columns) - 1)
-    for name, columns in HEADERS.items()
+    "COURIERS": ["row_key", "park_id", "driver_id", "telegram_id", "phone", "full_name", "city", "transport_type", "work_status", "balance_rub", "last_seen_at", "last_synced_at", "payload_json"],
+    "ORDERS": ["row_key", "park_id", "driver_id", "order_id", "created_at", "ended_at", "status", "order_amount_rub", "distance_km", "transport_type", "payload_json", "updated_at"],
+    "MONTHLY_STATS": ["row_key", "park_id", "driver_id", "month", "orders_count", "order_amount_rub", "earned_rub", "distance_km", "distance_missing_orders", "distance_estimated_orders", "transport_type", "distance_verb", "orders_collected", "income_collected", "orders_stale", "income_stale", "updated_at"],
+    "SYNC_QUEUE": ["row_key", "park_id", "driver_id", "telegram_id", "phone", "work_status", "last_seen_at", "next_sync_at", "last_sync_at", "lease_until", "fail_count", "last_error", "updated_at"],
+    "IMPORT_STATE": ["row_key", "park_id", "driver_id", "start_month", "next_month", "status", "months_completed", "last_error", "updated_at"],
+    "SYNC_LOG": ["timestamp", "park_id", "driver_id", "operation", "result", "records_count", "duration_ms", "details"],
 }
 
 
 class GoogleSheetsError(RuntimeError):
-    """Raised when Google Sheets returns an API or transport error."""
+    """Raised when the Apps Script endpoint rejects a request."""
 
 
 class GoogleSheetsStore:
     def __init__(
         self,
         *,
-        spreadsheet_id: str,
-        service_account_json: str,
+        spreadsheet_id: str = "",
+        apps_script_url: str,
+        apps_script_secret: str,
         outbox_path: str,
-        request_timeout_sec: float = 20.0,
+        request_timeout_sec: float = 25.0,
         batch_size: int = 150,
         logger: Any,
     ) -> None:
-        self.spreadsheet_id = spreadsheet_id.strip()
-        self.raw_service_account = service_account_json.strip()
+        self.spreadsheet_id = str(spreadsheet_id or "").strip()
+        self.url = str(apps_script_url or "").strip()
+        self.secret = str(apps_script_secret or "").strip()
         self.outbox_path = Path(outbox_path)
-        self.request_timeout_sec = max(5.0, float(request_timeout_sec))
+        self.request_timeout_sec = max(8.0, float(request_timeout_sec))
         self.batch_size = max(1, min(int(batch_size), 500))
         self.logger = logger
         self.session: aiohttp.ClientSession | None = None
-        self.credentials: Any = None
-        self._token_lock = asyncio.Lock()
         self._outbox_lock = asyncio.Lock()
-        self._row_indices: dict[str, dict[str, int]] = {}
         self._ready = False
         self._outbox: dict[str, dict[str, list[Any]]] = self._read_outbox()
-
-    @staticmethod
-    def _range_path(range_name: str) -> str:
-        return quote(range_name, safe="")
-
-    @staticmethod
-    def _service_account_info(raw: str) -> dict[str, Any]:
-        text = raw.strip()
-        if not text:
-            raise GoogleSheetsError("GOOGLE_SERVICE_ACCOUNT_JSON не задан")
-        try:
-            parsed = json.loads(text)
-        except json.JSONDecodeError:
-            try:
-                decoded = base64.b64decode(text, validate=True).decode("utf-8")
-                parsed = json.loads(decoded)
-            except Exception as exc:
-                raise GoogleSheetsError(
-                    "GOOGLE_SERVICE_ACCOUNT_JSON должен содержать JSON или Base64(JSON)"
-                ) from exc
-        if not isinstance(parsed, dict) or not parsed.get("client_email") or not parsed.get("private_key"):
-            raise GoogleSheetsError("В Service Account JSON отсутствуют client_email/private_key")
-        return parsed
 
     def _read_outbox(self) -> dict[str, dict[str, list[Any]]]:
         try:
@@ -121,30 +62,18 @@ class GoogleSheetsStore:
             raw = json.loads(self.outbox_path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
                 return {}
-            result: dict[str, dict[str, list[Any]]] = {}
-            for tab, rows in raw.items():
-                if tab not in HEADERS or not isinstance(rows, dict):
-                    continue
-                result[tab] = {
-                    str(key): value
-                    for key, value in rows.items()
-                    if isinstance(value, list) and value
-                }
-            return result
+            return {
+                tab: {str(k): v for k, v in rows.items() if isinstance(v, list)}
+                for tab, rows in raw.items()
+                if tab in HEADERS and isinstance(rows, dict)
+            }
         except Exception as exc:
-            self.logger.error(
-                "Google Sheets: не удалось прочитать outbox (%s); файл не удалён",
-                type(exc).__name__,
-            )
+            self.logger.error("Google Sheets: не удалось прочитать outbox (%s)", type(exc).__name__)
             return {}
 
     def _write_outbox(self) -> None:
         self.outbox_path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=self.outbox_path.name + ".",
-            suffix=".tmp",
-            dir=str(self.outbox_path.parent),
-        )
+        fd, tmp_name = tempfile.mkstemp(prefix=self.outbox_path.name + ".", suffix=".tmp", dir=str(self.outbox_path.parent))
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as file:
                 json.dump(self._outbox, file, ensure_ascii=False, separators=(",", ":"), default=str)
@@ -158,118 +87,74 @@ class GoogleSheetsStore:
             except OSError:
                 pass
 
-    async def initialize(self) -> None:
-        if self._ready:
-            return
+    async def _open_session(self) -> None:
+        if self.session is None or self.session.closed:
+            self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.request_timeout_sec))
+
+    async def _read_response(self, response: aiohttp.ClientResponse) -> dict[str, Any]:
+        raw = await response.text()
+        if response.status >= 400:
+            raise GoogleSheetsError(f"HTTP {response.status}: {raw[:400]}")
         try:
-            from google.auth.transport.requests import Request
-            from google.oauth2.service_account import Credentials
-        except ImportError as exc:
-            raise GoogleSheetsError(
-                "Не установлен google-auth. Добавьте google-auth в requirements.txt"
-            ) from exc
+            value = json.loads(raw) if raw else {}
+        except json.JSONDecodeError as exc:
+            raise GoogleSheetsError("Apps Script вернул некорректный JSON") from exc
+        if not isinstance(value, dict):
+            raise GoogleSheetsError("Apps Script вернул неожиданный формат ответа")
+        if value.get("ok") is False:
+            raise GoogleSheetsError(str(value.get("error") or value.get("message") or "Apps Script вернул ok=false")[:400])
+        return value
 
-        info = self._service_account_info(self.raw_service_account)
-        self.credentials = Credentials.from_service_account_info(info, scopes=SCOPES)
-        self.logger.info("Google Sheets: используется Service Account %s", info.get("client_email", "unknown"))
-        self.session = aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=self.request_timeout_sec)
-        )
-        self._auth_request = Request()
-        try:
-            metadata = await self._request(
-                "GET",
-                f"/{quote(self.spreadsheet_id, safe='')}",
-                params={"fields": "sheets.properties(sheetId,title)"},
-            )
-            existing = {
-                str(item.get("properties", {}).get("title") or "")
-                for item in metadata.get("sheets", [])
-            }
-            missing = [name for name in HEADERS if name not in existing]
-            if missing:
-                await self._request(
-                    "POST",
-                    f"/{quote(self.spreadsheet_id, safe='')}:batchUpdate",
-                    body={
-                        "requests": [
-                            {"addSheet": {"properties": {"title": name}}}
-                            for name in missing
-                        ]
-                    },
-                )
-            for tab, columns in HEADERS.items():
-                header = await self._request(
-                    "GET",
-                    f"/{quote(self.spreadsheet_id, safe='')}/values/{self._range_path(tab + '!A1:' + COLUMN_END[tab] + '1')}",
-                )
-                values = header.get("values") or []
-                if not values or values[0] != columns:
-                    await self._request(
-                        "PUT",
-                        f"/{quote(self.spreadsheet_id, safe='')}/values/{self._range_path(tab + '!A1:' + COLUMN_END[tab] + '1')}",
-                        params={"valueInputOption": "RAW"},
-                        body={"values": [columns]},
-                    )
-            self._ready = True
-            pending = sum(len(rows) for rows in self._outbox.values())
-            self.logger.info(
-                "Google Sheets: подключение готово; листов=%s отложенных строк=%s",
-                len(HEADERS), pending,
-            )
-        except Exception:
-            await self.close()
-            raise
-
-    async def _access_token(self) -> str:
-        if self.credentials is None:
-            raise GoogleSheetsError("Google Sheets store не инициализирован")
-        async with self._token_lock:
-            if not self.credentials.valid or self.credentials.expired or not self.credentials.token:
-                await asyncio.to_thread(self.credentials.refresh, self._auth_request)
-            if not self.credentials.token:
-                raise GoogleSheetsError("Google OAuth не вернул access token")
-            return str(self.credentials.token)
-
-    async def _request(
-        self,
-        method: str,
-        path: str,
-        *,
-        params: dict[str, Any] | None = None,
-        body: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        if self.session is None:
-            raise GoogleSheetsError("HTTP-сессия Google Sheets не создана")
-        url = SHEETS_API + path
+    async def _request(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        await self._open_session()
+        assert self.session is not None
         last_error = "unknown"
         for attempt in range(4):
             try:
-                token = await self._access_token()
-                async with self.session.request(
-                    method,
-                    url,
-                    params=params,
-                    json=body,
-                    headers={"Authorization": f"Bearer {token}"},
-                ) as response:
-                    response_text = await response.text()
-                    if 200 <= response.status < 300:
-                        if not response_text:
-                            return {}
-                        try:
-                            result = json.loads(response_text)
-                            return result if isinstance(result, dict) else {}
-                        except json.JSONDecodeError as exc:
-                            raise GoogleSheetsError("Google API вернул некорректный JSON") from exc
-                    last_error = f"HTTP {response.status}: {response_text[:400]}"
-                    if response.status not in (408, 429, 500, 502, 503, 504):
-                        raise GoogleSheetsError(last_error)
-            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-                last_error = type(exc).__name__
+                if payload is None:
+                    async with self.session.get(self.url, allow_redirects=True) as response:
+                        return await self._read_response(response)
+
+                body = dict(payload)
+                body["secret"] = self.secret
+                # Apps Script ContentService may answer POST with a 302 to a
+                # one-time googleusercontent URL. Fetch that URL explicitly.
+                async with self.session.post(self.url, json=body, allow_redirects=False) as response:
+                    if response.status in (301, 302, 303) and response.headers.get("Location"):
+                        redirected = urljoin(self.url, response.headers["Location"])
+                        async with self.session.get(redirected, allow_redirects=True) as final_response:
+                            return await self._read_response(final_response)
+                    if response.status in (307, 308) and response.headers.get("Location"):
+                        redirected = urljoin(self.url, response.headers["Location"])
+                        async with self.session.post(redirected, json=body, allow_redirects=True) as final_response:
+                            return await self._read_response(final_response)
+                    return await self._read_response(response)
+            except asyncio.CancelledError:
+                raise
+            except (aiohttp.ClientError, asyncio.TimeoutError, GoogleSheetsError) as exc:
+                last_error = str(exc)[:400] or type(exc).__name__
+                if isinstance(exc, GoogleSheetsError) and not any(x in last_error for x in ("HTTP 408", "HTTP 429", "HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504")):
+                    raise
             if attempt < 3:
                 await asyncio.sleep(min(2 ** attempt, 8))
-        raise GoogleSheetsError(f"Google Sheets request failed: {last_error}")
+        raise GoogleSheetsError(f"Apps Script request failed: {last_error}")
+
+    async def initialize(self) -> None:
+        if self._ready:
+            return
+        if not self.url.startswith("https://script.google.com/macros/s/") or not self.url.endswith("/exec"):
+            raise GoogleSheetsError("GOOGLE_APPS_SCRIPT_URL должен быть опубликованным URL вида https://script.google.com/macros/s/.../exec")
+        if not self.secret:
+            raise GoogleSheetsError("GOOGLE_APPS_SCRIPT_SECRET не задан")
+        health = await self._request()
+        if health.get("ok") is False:
+            raise GoogleSheetsError("Apps Script health check вернул ok=false")
+        result = await self._request({"action": "initialize"})
+        if result.get("ok") is not True:
+            raise GoogleSheetsError("Apps Script initialize не подтвердил ok=true")
+        self._ready = True
+        pending = sum(len(rows) for rows in self._outbox.values())
+        self.logger.info("Google Sheets: Apps Script подключён; ожидающих строк outbox=%s", pending)
 
     async def enqueue_rows(self, tab: str, rows: list[list[Any]]) -> None:
         if tab not in HEADERS or not rows:
@@ -279,113 +164,35 @@ class GoogleSheetsStore:
             target = self._outbox.setdefault(tab, {})
             for row in rows:
                 if not isinstance(row, list) or len(row) != expected:
-                    self.logger.warning(
-                        "Google Sheets: пропущена строка неверной длины tab=%s expected=%s",
-                        tab, expected,
-                    )
+                    self.logger.warning("Google Sheets: строка пропущена; tab=%s ожидается колонок=%s", tab, expected)
                     continue
                 key = str(row[0] or "").strip()
-                if not key:
-                    continue
-                target[key] = row
+                if key:
+                    target[key] = row
             await asyncio.to_thread(self._write_outbox)
 
-    async def _load_row_index(self, tab: str) -> dict[str, int]:
-        if tab in self._row_indices:
-            return self._row_indices[tab]
-        range_name = tab + "!A2:A"
-        data = await self._request(
-            "GET",
-            f"/{quote(self.spreadsheet_id, safe='')}/values/{self._range_path(range_name)}",
-        )
-        index: dict[str, int] = {}
-        for offset, row in enumerate(data.get("values") or [], start=2):
-            if row and str(row[0]).strip():
-                index[str(row[0]).strip()] = offset
-        self._row_indices[tab] = index
-        return index
-
-    async def _upsert_rows(self, tab: str, rows: list[list[Any]]) -> None:
-        index = await self._load_row_index(tab)
-        existing: list[dict[str, Any]] = []
-        new_rows: list[list[Any]] = []
-        for source_row in rows:
-            row = list(source_row)
-            key = str(row[0]).strip()
-            row_number = index.get(key)
-            if row_number:
-                if tab == "MONTHLY_STATS":
-                    current_range = f"{tab}!A{row_number}:Q{row_number}"
-                    current_result = await self._request(
-                        "GET",
-                        f"/{quote(self.spreadsheet_id, safe='')}/values/{self._range_path(current_range)}",
-                    )
-                    current_values = (current_result.get("values") or [[]])[0]
-                    current_values = current_values + [""] * (17 - len(current_values))
-                    # Historical order imports must never erase actual income totals
-                    # already collected by the existing Fleet transactions pipeline.
-                    if row[6] in ("", None) and current_values[6] not in ("", None):
-                        row[6] = current_values[6]
-                    if row[13] in ("", None, False) and str(current_values[13]).lower() in ("true", "1", "yes"):
-                        row[13] = current_values[13]
-                    if row[13] in ("", None, False):
-                        row[15] = current_values[15]
-                existing.append({
-                    "range": f"{tab}!A{row_number}:{COLUMN_END[tab]}{row_number}",
-                    "values": [row],
-                })
-            else:
-                new_rows.append(row)
-
-        if existing:
-            for start in range(0, len(existing), self.batch_size):
-                await self._request(
-                    "POST",
-                    f"/{quote(self.spreadsheet_id, safe='')}/values:batchUpdate",
-                    body={
-                        "valueInputOption": "RAW",
-                        "data": existing[start:start + self.batch_size],
-                    },
-                )
-
-        if new_rows:
-            range_name = tab + "!A1:" + COLUMN_END[tab]
-            try:
-                result = await self._request(
-                    "POST",
-                    f"/{quote(self.spreadsheet_id, safe='')}/values/{self._range_path(range_name)}:append",
-                    params={
-                        "valueInputOption": "RAW",
-                        "insertDataOption": "INSERT_ROWS",
-                    },
-                    body={"values": new_rows},
-                )
-                updated_range = str(
-                    (result.get("updates") or {}).get("updatedRange") or ""
-                )
-                match = re.search(r"!A(\d+):", updated_range)
-                if match:
-                    first_row = int(match.group(1))
-                    for offset, row in enumerate(new_rows):
-                        index[str(row[0]).strip()] = first_row + offset
-                else:
-                    self._row_indices.pop(tab, None)
-            except Exception:
-                # The server may have accepted an append even if its response
-                # was lost. Re-read keys before retrying to prevent duplicates.
-                self._row_indices.pop(tab, None)
-                raise
+    async def _upsert(self, tab: str, rows: list[list[Any]]) -> None:
+        if not rows:
+            return
+        # The Apps Script layer applies the same stable row_key upsert and
+        # preserves collected income fields in MONTHLY_STATS.
+        result = await self._request({"action": "upsert", "tab": tab, "rows": rows})
+        if result.get("ok") is not True:
+            raise GoogleSheetsError(f"Apps Script upsert failed for {tab}")
+        reported = int(result.get("records_count") or (int(result.get("updated") or 0) + int(result.get("inserted") or 0)))
+        if reported < 0:
+            raise GoogleSheetsError(f"Apps Script returned invalid record count for {tab}")
 
     async def flush_outbox(self) -> int:
         written = 0
         async with self._outbox_lock:
             for tab in list(self._outbox):
                 table = self._outbox.get(tab, {})
-                keys = list(table)[: self.batch_size]
+                keys = list(table)[:self.batch_size]
                 if not keys:
                     continue
                 rows = [table[key] for key in keys]
-                await self._upsert_rows(tab, rows)
+                await self._upsert(tab, rows)
                 for key, sent_row in zip(keys, rows):
                     if table.get(key) == sent_row:
                         table.pop(key, None)
@@ -396,31 +203,22 @@ class GoogleSheetsStore:
         return written
 
     async def monthly_stats_for_courier(self, park_id: str, driver_id: str) -> list[list[Any]]:
-        range_name = "MONTHLY_STATS!A2:Q"
-        data = await self._request(
-            "GET",
-            f"/{quote(self.spreadsheet_id, safe='')}/values/{self._range_path(range_name)}",
-        )
-        result = []
-        for row in data.get("values") or []:
-            padded = row + [""] * (17 - len(row))
-            if str(padded[1]) == str(park_id) and str(padded[2]) == str(driver_id):
-                result.append(padded)
-        return result
+        result = await self._request({
+            "action": "get_monthly_stats",
+            "park_id": str(park_id),
+            "driver_id": str(driver_id),
+        })
+        records = result.get("records") or []
+        return [row for row in records if isinstance(row, list)]
 
     async def import_state_for_courier(self, park_id: str, driver_id: str) -> list[Any] | None:
-        key = f"{park_id}:{driver_id}"
-        index = await self._load_row_index("IMPORT_STATE")
-        row_number = index.get(key)
-        if not row_number:
-            return None
-        range_name = f"IMPORT_STATE!A{row_number}:I{row_number}"
-        data = await self._request(
-            "GET",
-            f"/{quote(self.spreadsheet_id, safe='')}/values/{self._range_path(range_name)}",
-        )
-        values = data.get("values") or []
-        return (values[0] + [""] * 9)[:9] if values else None
+        result = await self._request({
+            "action": "get_import_state",
+            "park_id": str(park_id),
+            "driver_id": str(driver_id),
+        })
+        state = result.get("state")
+        return state if isinstance(state, list) else None
 
     async def worker(self, *, interval_sec: float = 30.0) -> None:
         while True:
@@ -431,10 +229,7 @@ class GoogleSheetsStore:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self.logger.warning(
-                    "Google Sheets: outbox пока не отправлен; данные сохранены локально; error=%s",
-                    type(exc).__name__,
-                )
+                self.logger.warning("Google Sheets: outbox сохранён локально; отправка не удалась (%s)", type(exc).__name__)
             await asyncio.sleep(max(5.0, interval_sec))
 
     async def close(self) -> None:
