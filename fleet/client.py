@@ -31,6 +31,8 @@ async def post_fleet_with_retry(
     headers_factory: Any,
     recover_http_session: Any,
     logger: Any,
+    rate_limit_wait: Any,
+    rate_limit_feedback: Any,
 ) -> dict[str, Any]:
     url = f"{api_url}{path}"
     http_session = await get_http_session(session)
@@ -63,6 +65,8 @@ async def post_fleet_with_retry(
             semaphore_wait_started = time.monotonic()
             async with semaphore:
                 semaphore_wait_ms = int((time.monotonic() - semaphore_wait_started) * 1000)
+                # One shared pacer covers every Fleet endpoint and background worker.
+                await rate_limit_wait()
                 request_started = time.monotonic()
                 async with metrics_lock:
                     metric = request_metrics[group]
@@ -121,6 +125,7 @@ async def post_fleet_with_retry(
                                 retry_after = retry_delay
                             retryable = True
                             last_err = "HTTP 429"
+                            await rate_limit_feedback(retry_after)
                         elif 500 <= resp.status <= 599:
                             retryable = True
                             retry_after = retry_delay
@@ -147,6 +152,7 @@ async def post_fleet_with_retry(
                                     f"Fleet API invalid JSON on {path}: {type(exc).__name__}: {exc!r}"
                                 ) from exc
                             circuit_success(group)
+                            await rate_limit_feedback(0.0)
                             if attempt:
                                 async with metrics_lock:
                                     request_metrics[group]["retry_success"] += 1
