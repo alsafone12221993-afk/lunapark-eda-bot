@@ -28,6 +28,7 @@ from fleet.metrics import fleet_metrics_worker as run_fleet_metrics_worker
 from fleet.auth import yandex_headers
 from fleet.schema import FLEET_SCHEMA_DDL
 from fleet.postgres import diagnose_postgres_network
+from fleet.postgres_store import persist_fleet_cache
 from fleet.postgres_workers import (
     postgres_cache_worker as run_postgres_cache_worker,
     postgres_connection_worker as run_postgres_connection_worker,
@@ -943,25 +944,13 @@ async def _init_postgres_cache() -> bool:
 
 
 async def _persist_fleet_cache_to_postgres() -> bool:
-    if _POSTGRES_POOL is None:
-        return False
-    try:
-        payload = _read_json(FLEET_CACHE_FILE, {})
-        if not isinstance(payload, dict):
-            return False
-        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        async with _POSTGRES_POOL.acquire() as conn:
-            await conn.execute(
-                """INSERT INTO bot_state (state_key, payload, updated_at)
-                   VALUES ($1, $2::jsonb, NOW())
-                   ON CONFLICT (state_key) DO UPDATE
-                   SET payload = EXCLUDED.payload, updated_at = NOW()""",
-                _POSTGRES_CACHE_KEY, encoded,
-            )
-        return True
-    except Exception:
-        logger.exception("PostgreSQL: не удалось сохранить Fleet cache")
-        return False
+    return await persist_fleet_cache(
+        pool=_POSTGRES_POOL,
+        cache_file=FLEET_CACHE_FILE,
+        cache_key=_POSTGRES_CACHE_KEY,
+        read_json=_read_json,
+        logger=logger,
+    )
 
 
 def _fleet_parse_iso(raw: Any) -> datetime | None:
