@@ -26,6 +26,12 @@ from fleet.client import post_fleet_with_retry
 from fleet.retry import fleet_retry_sleep
 from fleet.metrics import fleet_metrics_worker as run_fleet_metrics_worker
 from fleet.auth import yandex_headers
+from fleet.cache_utils import (
+    fleet_cache_entry_timestamp,
+    fleet_datetime_from_cache,
+    fleet_parse_iso,
+    merge_fleet_cache_payloads,
+)
 
 # ================= КОНФИГУРАЦИЯ =================
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
