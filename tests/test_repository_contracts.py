@@ -39,6 +39,37 @@ class FleetLimitsTests(unittest.TestCase):
         )
 
 
+class FleetSyncQueueTests(unittest.IsolatedAsyncioTestCase):
+    async def test_finish_job_parses_iso_last_seen_for_active_interval(self):
+        from datetime import datetime, timezone
+        from fleet.sync_queue import finish_sync_job
+
+        state_cache = {
+            "park:driver": {
+                "park_id": "park",
+                "driver_id": "driver",
+                "last_seen_at": "2026-12-24T04:00:00+00:00",
+                "work_status": "",
+                "fail_count": 2,
+            }
+        }
+        await finish_sync_job(
+            pool=None,
+            state_cache=state_cache,
+            job={"park_id": "park", "driver_id": "driver", "_cache_key": "park:driver"},
+            success=True,
+            error="",
+            active_interval=100,
+            idle_interval=1000,
+            save_cache=lambda: None,
+            parse_iso=lambda value: datetime.fromisoformat(value).astimezone(timezone.utc),
+            now=lambda: 1000.0,
+            rand=lambda low, high: 1.0,
+        )
+        self.assertEqual(state_cache["park:driver"]["next_sync_at"], 1100.0)
+        self.assertEqual(state_cache["park:driver"]["fail_count"], 0)
+
+
 class RepositoryContracts(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
