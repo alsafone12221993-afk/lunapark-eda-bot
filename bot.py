@@ -2028,6 +2028,11 @@ def save_user_session(
     entry = db.get(key)
     if not isinstance(entry, dict):
         entry = {}
+    previous_link = (
+        str(entry.get("park_id") or ""),
+        str(entry.get("driver_id") or ""),
+        normalize_phone(str(entry.get("phone") or "")),
+    )
     now_iso = datetime.now(timezone.utc).isoformat()
     if not entry.get("registered_at"):
         entry["registered_at"] = now_iso
@@ -2050,6 +2055,25 @@ def save_user_session(
         entry["bonus_completed"] = bool(bonus_completed)
     db[key] = entry
     _write_json(USERS_FILE, db)
+
+    # Prime the background sync queue immediately when a courier is newly linked.
+    # This avoids waiting for the periodic roster refresh after the first registration.
+    current_link = (
+        str(entry.get("park_id") or ""),
+        str(entry.get("driver_id") or ""),
+        normalize_phone(str(entry.get("phone") or "")),
+    )
+    if all(current_link) and current_link != previous_link:
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(
+                _refresh_fleet_courier_roster(force=True),
+                name=f"fleet-roster-prime-{key}",
+            )
+            logger.info("Fleet sync: новый профиль поставлен в очередь предварительной загрузки telegram_id=%s", key)
+        except RuntimeError:
+            # save_user_session can also be called from synchronous maintenance code.
+            pass
     return entry
 
 
