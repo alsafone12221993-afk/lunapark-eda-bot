@@ -1,6 +1,8 @@
 """Pure helpers for Fleet cache timestamps and merge semantics."""
 
 from datetime import datetime, timezone
+import hashlib
+import json
 from typing import Any
 
 
@@ -76,3 +78,13 @@ def fleet_datetime_from_cache(value: Any) -> datetime | None:
         except (OverflowError, OSError, ValueError):
             return None
     return fleet_parse_iso(value)
+
+
+def transaction_cache_item_key(tx: dict[str, Any]) -> str:
+    """Return a stable transaction key, hashing content when Fleet omits an ID."""
+    for field in ("id", "transaction_id", "transactionId", "event_id"):
+        value = str(tx.get(field) or "").strip()
+        if value:
+            return f"id:{value}"
+    raw = json.dumps(tx, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    return "hash:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
