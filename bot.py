@@ -20,6 +20,7 @@ import aiohttp
 import asyncpg
 from aiohttp import web
 from fleet.reliability import FleetCircuitBreaker
+from fleet.http import FleetHttpClient
 
 # ================= КОНФИГУРАЦИЯ =================
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -1870,51 +1871,20 @@ async def _close_postgres_cache() -> None:
         _POSTGRES_POOL = None
 
 
-# Один HTTP-клиент для всех обращений к Fleet API: повторное использование TCP/TLS-соединений.
-_FLEET_HTTP_SESSION: aiohttp.ClientSession | None = None
-_FLEET_HTTP_SESSION_LOCK = asyncio.Lock()
+# Fleet HTTP connection pooling and lifecycle are isolated from bot handlers.
+_FLEET_HTTP_CLIENT = FleetHttpClient(logger=logging.getLogger(__name__))
 
 
 async def _get_fleet_http_session(fallback: aiohttp.ClientSession | None = None) -> aiohttp.ClientSession:
-    global _FLEET_HTTP_SESSION
-    if _FLEET_HTTP_SESSION is not None and not _FLEET_HTTP_SESSION.closed:
-        return _FLEET_HTTP_SESSION
-    async with _FLEET_HTTP_SESSION_LOCK:
-        if _FLEET_HTTP_SESSION is None or _FLEET_HTTP_SESSION.closed:
-            connector = aiohttp.TCPConnector(
-                limit=20,
-                limit_per_host=8,
-                ttl_dns_cache=300,
-                keepalive_timeout=30,
-                enable_cleanup_closed=True,
-            )
-            _FLEET_HTTP_SESSION = aiohttp.ClientSession(
-                connector=connector,
-                timeout=aiohttp.ClientTimeout(total=70, connect=15, sock_read=60),
-                headers={"Connection": "keep-alive"},
-            )
-    return _FLEET_HTTP_SESSION
+    return await _FLEET_HTTP_CLIENT.get_session(fallback)
 
 
 async def _recover_fleet_http_session(expected_session: aiohttp.ClientSession) -> None:
-    """Refreshes DNS without closing the shared session or disrupting queued requests."""
-    async with _FLEET_HTTP_SESSION_LOCK:
-        if _FLEET_HTTP_SESSION is not expected_session or expected_session.closed:
-            return
-        connector = expected_session.connector
-        if connector is not None:
-            try:
-                connector.clear_dns_cache()
-            except Exception:
-                logger.debug("Fleet DNS cache clear failed", exc_info=True)
+    await _FLEET_HTTP_CLIENT.recover(expected_session)
 
 
 async def _close_fleet_http_session() -> None:
-    global _FLEET_HTTP_SESSION
-    async with _FLEET_HTTP_SESSION_LOCK:
-        if _FLEET_HTTP_SESSION is not None and not _FLEET_HTTP_SESSION.closed:
-            await _FLEET_HTTP_SESSION.close()
-        _FLEET_HTTP_SESSION = None
+    await _FLEET_HTTP_CLIENT.close()
 
 
 async def fleet_metrics_worker() -> None:
