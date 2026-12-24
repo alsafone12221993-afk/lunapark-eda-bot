@@ -9410,6 +9410,38 @@ async def handle_miniapp_stats(request: web.Request) -> web.Response:
         driver_id = str(driver["id"])
         await _hydrate_courier_cache_from_postgres(park, driver_id)
 
+        # First visit must not wait for a long Fleet API request. If the
+        # background sync has not populated both ledgers yet, queue/keep the
+        # courier in the priority roster and let the Mini App poll again.
+        cache_key = f"{park['park_id']}:{driver_id}"
+        current_month = datetime.now(MSK_TZ).strftime("%Y-%m")
+        current_orders_key = f"{cache_key}:{current_month}"
+        has_transactions_snapshot = isinstance(DRIVER_TRANSACTIONS_CACHE.get(cache_key), dict)
+        has_orders_snapshot = isinstance(DRIVER_MONTH_ORDERS_CACHE.get(current_orders_key), dict)
+        if not (has_transactions_snapshot and has_orders_snapshot):
+            try:
+                await _refresh_fleet_courier_roster(force=True)
+            except Exception as exc:
+                logger.warning(
+                    "Mini App stats: не удалось приоритизировать предварительную загрузку driver=%s error=%s",
+                    driver_id, type(exc).__name__,
+                )
+            logger.info(
+                "Mini App stats: данные ещё готовятся driver=%s transactions_cached=%s orders_cached=%s",
+                driver_id, has_transactions_snapshot, has_orders_snapshot,
+            )
+            return web.json_response(
+                {
+                    "ok": True,
+                    "pending": True,
+                    "income": {},
+                    "stats": {"ok": False, "periods": _empty_periods()},
+                    "bonus": {"visible": False},
+                    "warnings": ["data_preparing"],
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+
         income_task = asyncio.create_task(
             _get_driver_income(session, park, driver_id, force_refresh=False)
         )
