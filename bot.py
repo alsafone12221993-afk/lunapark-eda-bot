@@ -47,6 +47,15 @@ from fleet.postgres_workers import (
     postgres_connection_worker as run_postgres_connection_worker,
 )
 from fleet.city_groups import normalize_demand_city_key, resolve_profile_city_for_order
+from fleet.slot_notifications import (
+    DEFAULT_SLOT_NOTIFICATIONS_ENABLED,
+    SLOT_EXIT_CONFIRMATION_SECONDS,
+    complete_slot_state,
+    format_slot_duration,
+    observe_slot_status,
+    parse_slot_datetime,
+    slot_notifications_enabled,
+)
 from fleet.cache_utils import (
     fleet_cache_entry_timestamp,
     fleet_datetime_from_cache,
@@ -418,6 +427,7 @@ def _data_file(filename: str) -> str:
 
 
 USERS_FILE = _data_file("users_db.json")
+SLOT_NOTIFICATION_STATE_FILE = _data_file("slot_notification_state.json")
 APPS_FILE = _data_file("applications.json")
 DRIVERS_CACHE_FILE = _data_file("drivers_cache.json")
 CLIENT_LEADS_FILE = _data_file("client_leads.json")
@@ -1392,6 +1402,7 @@ def _fleet_semaphore(path: str) -> asyncio.Semaphore:
 
 PENDING_PROFILES: dict[str, list[dict[str, Any]]] = {}
 _FILE_LOCKS: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+_SLOT_NOTIFICATION_LOCKS: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 _STATS_LOCKS: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 _FLOOD_TIMESTAMPS: dict[str, list[float]] = defaultdict(list)
 
@@ -1631,6 +1642,7 @@ def kb_courier_cabinet(show_bonus: bool = True) -> dict[str, Any]:
             ["🤖 ИИ-помощник", "❓ Помощь"],
             ["📚 Как работать курьеру"],
         ])
+    rows.append(["🔔 Уведомления о смене"])
     rows.append(["⬅️ В начало"])
     return _reply_kb(rows)
 
@@ -5496,8 +5508,40 @@ async def handle_telegram_callback(update: dict[str, Any]) -> None:
     message_id = message.get("message_id")
     data = str(query.get("data") or "")
     if not sender_id or not chat_id:
-        await answer_callback_query(callback_id, "Не удалось определить администратора.", True)
+        await answer_callback_query(callback_id, "Не удалось определить пользователя.", True)
         return
+
+    if data.startswith("slot_notify:"):
+        if str(sender_id) != str(chat_id):
+            await answer_callback_query(callback_id, "Настройка доступна только владельцу чата.", True)
+            return
+        record = get_user_record(sender_id)
+        if not (record.get("park_id") and record.get("driver_id") and record.get("phone")):
+            await answer_callback_query(callback_id, "Сначала привяжи профиль курьера через «✅ Уже курьер».", True)
+            return
+        action = data.split(":", 1)[1]
+        if action in ("on", "off"):
+            enabled = action == "on"
+            if not await set_slot_notifications_enabled(sender_id, enabled):
+                await answer_callback_query(callback_id, "Не удалось сохранить настройку. Попробуй ещё раз.", True)
+                return
+            answer = "Уведомления включены." if enabled else "Уведомления отключены."
+        else:
+            enabled = slot_notifications_enabled(record)
+            answer = "Уведомления включены." if enabled else "Уведомления отключены."
+        await answer_callback_query(callback_id, answer)
+        if message_id:
+            try:
+                async with aiohttp.ClientSession() as session:
+                    await tg_api(session, "editMessageReplyMarkup", {
+                        "chat_id": chat_id,
+                        "message_id": message_id,
+                        "reply_markup": slot_notification_keyboard(enabled),
+                    })
+            except Exception:
+                logger.debug("Не удалось обновить кнопку уведомлений chat_id=%s", chat_id)
+        return
+
     if not is_admin_user(sender_id, chat_id):
         await answer_callback_query(callback_id, "Нет доступа.", True)
         return
@@ -7083,6 +7127,7 @@ async def show_courier_welcome(chat_id: int | str, driver: dict[str, Any]) -> No
         cabinet_row: list[dict[str, Any]] = [
             {"text": "📱 Открыть личный кабинет", "web_app": {"url": MINI_APP_URL}}
         ]
+        cabinet_row.append({"text": "🔔 Уведомления о смене", "callback_data": "slot_notify:settings"})
         if is_admin_user(chat_id, chat_id):
             cabinet_row.append({"text": "← К старту", "callback_data": "cabinet_back_start"})
         reply_markup = {"inline_keyboard": [cabinet_row]}
@@ -8228,6 +8273,26 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
 
     is_super = is_superadmin_user(sender_id, chat_id)
     is_adm = is_admin_user(sender_id, chat_id)
+
+    slot_action = raw_text.strip().casefold()
+    if slot_action in {
+        "/notifications", "уведомления о смене", "🔔 уведомления о смене",
+        "slot_notify:settings",
+    }:
+        await show_slot_notification_settings(chat_id)
+        return
+    if slot_action in {"🔕 отключить уведомления", "slot_notify:off", "отключить уведомления"}:
+        if not await set_slot_notifications_enabled(chat_id, False):
+            await tg_send_text(chat_id, "Не удалось изменить настройку. Проверь, что профиль курьера привязан.")
+        else:
+            await tg_send_text(chat_id, "🔕 Уведомления об окончании слота отключены. Включить их можно в разделе «Уведомления о смене».")
+        return
+    if slot_action in {"🔔 включить уведомления", "slot_notify:on", "включить уведомления"}:
+        if not await set_slot_notifications_enabled(chat_id, True):
+            await tg_send_text(chat_id, "Не удалось изменить настройку. Проверь, что профиль курьера привязан.")
+        else:
+            await tg_send_text(chat_id, "🔔 Уведомления об окончании слота снова включены.")
+        return
 
     if raw_text.startswith("/addadmin"):
         if not is_super:
