@@ -6804,6 +6804,77 @@ async def _get_driver_income(
 
 
 
+_TRANSACTION_CATEGORY_CACHE: dict[str, dict[str, Any]] = {}
+_TRANSACTION_CATEGORY_LOCKS: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+_TRANSACTION_CATEGORY_CACHE_TTL_SEC = 6 * 60 * 60
+
+
+async def _get_transaction_category_groups(
+    session: aiohttp.ClientSession,
+    park: dict[str, str],
+) -> dict[str, str]:
+    """Map Fleet category IDs to category groups so signed fee debits are always counted."""
+    park_id = str(park["park_id"])
+    cached = _TRANSACTION_CATEGORY_CACHE.get(park_id)
+    now = time.time()
+    if (
+        isinstance(cached, dict)
+        and isinstance(cached.get("groups"), dict)
+        and now - float(cached.get("updated_at") or 0) < _TRANSACTION_CATEGORY_CACHE_TTL_SEC
+    ):
+        return cached["groups"]
+
+    async with _TRANSACTION_CATEGORY_LOCKS[park_id]:
+        cached = _TRANSACTION_CATEGORY_CACHE.get(park_id)
+        now = time.time()
+        if (
+            isinstance(cached, dict)
+            and isinstance(cached.get("groups"), dict)
+            and now - float(cached.get("updated_at") or 0) < _TRANSACTION_CATEGORY_CACHE_TTL_SEC
+        ):
+            return cached["groups"]
+        try:
+            data = await _post_fleet_with_retry(
+                session,
+                park,
+                "/v2/parks/transactions/categories/list",
+                {
+                    "query": {
+                        "park": {"id": park_id},
+                        "category": {"is_affecting_driver_balance": True},
+                    }
+                },
+                max_attempts=2,
+                request_timeout_sec=15,
+            )
+            categories = data.get("categories") or []
+            groups = {
+                str(item.get("id")): str(item.get("group_id") or "").strip().lower()
+                for item in categories
+                if isinstance(item, dict) and item.get("id")
+            }
+            _TRANSACTION_CATEGORY_CACHE[park_id] = {"updated_at": now, "groups": groups}
+            logger.info(
+                "Fleet transaction categories loaded: park=%s categories=%s fee_categories=%s",
+                park_id,
+                len(groups),
+                sum(1 for group in groups.values() if group in ("platform_fees", "partner_fees")),
+            )
+            return groups
+        except Exception as exc:
+            if isinstance(cached, dict) and isinstance(cached.get("groups"), dict):
+                logger.warning(
+                    "Fleet transaction categories unavailable: use cached park=%s error=%s",
+                    park_id, type(exc).__name__,
+                )
+                return cached["groups"]
+            logger.warning(
+                "Fleet transaction categories unavailable: park=%s error=%s; use transaction descriptions",
+                park_id, type(exc).__name__,
+            )
+            return {}
+
+
 async def _get_driver_income_refresh(
     session: aiohttp.ClientSession,
     park: dict[str, str],
@@ -6823,6 +6894,7 @@ async def _get_driver_income_refresh(
     txs = await _get_cached_driver_transactions(
         session, park, driver_id, force_refresh=force_refresh
     )
+    category_groups = await _get_transaction_category_groups(session, park)
 
     previous_week_start = week_start - timedelta(days=7)
     totals = {key: Decimal("0") for key in ("today", "week", "prev_week", "month")}
@@ -6833,11 +6905,15 @@ async def _get_driver_income_refresh(
     used = 0
 
     for tx in txs:
+        category_id = str(tx.get("category_id") or "").strip()
+        category_group_id = str(
+            tx.get("category_group_id") or category_groups.get(category_id) or ""
+        ).strip().lower()
         cat_name = " ".join(
             value for value in (
                 str(tx.get("category_name") or "").strip(),
-                str(tx.get("category_id") or "").strip(),
-                str(tx.get("category_group_id") or "").strip(),
+                category_id,
+                category_group_id,
             ) if value
         )
         desc = str(tx.get("description") or tx.get("comment") or tx.get("reason") or "").strip()
