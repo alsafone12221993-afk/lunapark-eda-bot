@@ -373,12 +373,18 @@ class RepositoryContracts(unittest.TestCase):
         self.assertIn('id: "referral"', self.app_js)
         self.assertIn('data-guide="referral"', self.app_js)
 
-    def test_linked_courier_start_keyboard_keeps_cabinet_entry(self):
-        self.assertIn('keyboard["is_persistent"] = True', self.bot)
-        self.assertIn('"web_app": {"url": MINI_APP_URL}', self.bot)
+    def test_linked_courier_start_keyboard_keeps_authenticated_cabinet_entry(self):
+        cabinet = self.bot.split("def kb_courier_cabinet(", 1)[1].split("def kb_courier_cabinet_inline(", 1)[0]
+        inline_cabinet = self.bot.split("def kb_courier_cabinet_inline(", 1)[1].split("def kb_admin_menu(", 1)[0]
+        self.assertIn('return {"remove_keyboard": True}', cabinet)
+        self.assertNotIn('"web_app": {"url": MINI_APP_URL}', cabinet)
+        self.assertIn('"web_app": {"url": MINI_APP_URL}', inline_cabinet)
+        self.assertIn('"text": "🛠 Админ-панель"', inline_cabinet)
+        self.assertIn('"callback_data": "cabinet_back_start"', inline_cabinet)
         self.assertIn('"type": "web_app", "text": "Кабинет"', self.bot)
         welcome = self.bot.split("async def show_courier_welcome(", 1)[1].split("def _support_inline_kb(", 1)[0]
-        self.assertNotIn('reply_markup={"remove_keyboard": True}', welcome)
+        self.assertIn('reply_markup={"remove_keyboard": True}', welcome)
+        self.assertIn('reply_markup=kb_courier_cabinet_inline(chat_id)', welcome)
         self.assertIn('📱 Открыть личный кабинет', welcome)
 
     def test_background_sync_and_database_tables(self):
