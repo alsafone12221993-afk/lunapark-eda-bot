@@ -5814,7 +5814,7 @@ async def build_orders_admin_text(force_refresh: bool = False) -> str:
 
 
 async def _build_orders_admin_text_impl(force_refresh: bool = False) -> str:
-    """Выполненные заказы за текущий день по курьерам и сумме цен."""
+    """Completed orders plus actual courier ledger income and line-hour averages for today."""
     now_mono = time.time()
     cached = ADMIN_ORDERS_CACHE.get("data")
     if not force_refresh and cached and now_mono - float(ADMIN_ORDERS_CACHE.get("ts") or 0) < 300:
@@ -5822,20 +5822,26 @@ async def _build_orders_admin_text_impl(force_refresh: bool = False) -> str:
     else:
         now_local = datetime.now(MSK_TZ)
         now = now_local.astimezone(timezone.utc)
-        cutoff = now_local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+        cutoff_local = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+        cutoff = cutoff_local.astimezone(timezone.utc)
         daily: dict[str, dict[str, Any]] = {}
         errors: list[str] = []
         parks_ok = 0
+        # Keep the exact order-to-courier mapping so ledger transactions are attributed
+        # to the courier who completed each order, not to the order's customer price.
+        park_order_refs: dict[str, dict[str, str]] = {}
+        park_lookup: dict[str, dict[str, str]] = {}
         async with aiohttp.ClientSession() as session:
             for park in PARKS_CONFIG:
+                park_id = str(park.get("park_id") or "")
+                park_lookup[park_id] = park
                 try:
-                    orders = await _get_cached_park_orders_today(
-                        session, park, cutoff, now
-                    )
+                    orders = await _get_cached_park_orders_today(session, park, cutoff, now)
                     parks_ok += 1
                     seen_ids: set[str] = set()
+                    order_driver_map: dict[str, str] = {}
                     for order in orders:
-                        order_id = str(order.get("id") or "")
+                        order_id = str(order.get("id") or "").strip()
                         if order_id and order_id in seen_ids:
                             continue
                         if order_id:
@@ -5845,29 +5851,133 @@ async def _build_orders_admin_text_impl(force_refresh: bool = False) -> str:
                         day = _extract_order_local_date(order)
                         if not day:
                             continue
-                        bucket = daily.setdefault(day, {"count": 0, "price": 0.0, "priced": 0, "drivers": {}})
+                        bucket = daily.setdefault(
+                            day, {"count": 0, "price": 0.0, "priced": 0, "drivers": {}}
+                        )
                         driver_name, driver_id = _extract_order_driver(order)
                         price = _extract_order_price(order)
                         bucket["count"] += 1
                         if price > 0:
                             bucket["price"] += price
                             bucket["priced"] += 1
-                        key = driver_id or driver_name
-                        driver = bucket["drivers"].setdefault(key, {"name": driver_name, "count": 0, "price": 0.0, "priced": 0})
+                        driver_key = f"{park_id}:{driver_id}" if driver_id else f"{park_id}:{driver_name}"
+                        driver = bucket["drivers"].setdefault(
+                            driver_key,
+                            {
+                                "name": driver_name, "count": 0, "price": 0.0,
+                                "priced": 0, "income": 0.0, "line_hours": 0.0,
+                            },
+                        )
                         driver["count"] += 1
                         if price > 0:
                             driver["price"] += price
                             driver["priced"] += 1
+                        if order_id and driver_id:
+                            order_driver_map[order_id] = driver_id
+                    if order_driver_map:
+                        park_order_refs[park_id] = order_driver_map
                 except Exception as exc:
                     logger.warning("Не удалось получить заказы парка %s: %s", park.get("name"), exc)
-                    errors.append(f"{park.get('name')}: {str(exc)[:160]}")
-        data = {
-            "daily": daily,
-            "errors": errors,
-            "parks_ok": parks_ok,
-            "parks_total": len(PARKS_CONFIG),
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-        }
+                    errors.append(f"{park.get('name')}: заказы — {str(exc)[:140]}")
+
+            # Actual income is taken from Fleet ledger transactions. Order price is
+            # deliberately not used as courier earnings.
+            income_by_driver: dict[str, Decimal] = defaultdict(Decimal)
+            for park_id, order_driver_map in park_order_refs.items():
+                park = park_lookup[park_id]
+                try:
+                    transactions = await _fetch_order_transactions(
+                        session, park, list(order_driver_map.keys())
+                    )
+                    category_groups = await _get_transaction_category_groups(session, park)
+                    for tx in transactions:
+                        order_id = str(tx.get("order_id") or "").strip()
+                        driver_id = order_driver_map.get(order_id)
+                        if not driver_id:
+                            continue
+                        currency = str(tx.get("currency_code") or "RUB").strip().upper()
+                        if currency != "RUB":
+                            continue
+                        category_id = str(tx.get("category_id") or "").strip()
+                        category_group = str(
+                            tx.get("category_group_id") or category_groups.get(category_id) or ""
+                        ).strip().lower()
+                        category_name = " ".join(
+                            value for value in (
+                                str(tx.get("category_name") or "").strip(),
+                                category_id, category_group,
+                            ) if value
+                        )
+                        description = str(
+                            tx.get("description") or tx.get("comment") or tx.get("reason") or ""
+                        ).strip()
+                        amount = _decimal_transaction_amount(tx)
+                        if amount and not _income_skip(category_name, description, amount):
+                            income_by_driver[f"{park_id}:{driver_id}"] += amount
+                except Exception as exc:
+                    errors.append(f"{park.get('name')}: доход — {type(exc).__name__}")
+                    logger.warning(
+                        "Orders report: ledger income failed park=%s error=%s",
+                        park.get("name"), type(exc).__name__,
+                    )
+
+            # Exact line time for couriers with ledger income, from local midnight to now.
+            supply_semaphore = asyncio.Semaphore(4)
+            line_hours_by_driver: dict[str, float] = {}
+
+            async def fetch_driver_line_hours(park: dict[str, str], driver_id: str) -> tuple[str, float]:
+                key = f"{park.get('park_id')}:{driver_id}"
+                async with supply_semaphore:
+                    result = await _fetch_driver_supply_hours(
+                        session, park, driver_id, cutoff, now
+                    )
+                seconds = max(0, int(result.get("supply_duration_seconds") or 0))
+                return key, seconds / 3600.0
+
+            supply_tasks = []
+            for composite_key in income_by_driver:
+                park_id, driver_id = composite_key.split(":", 1)
+                park = park_lookup.get(park_id)
+                if park and driver_id:
+                    supply_tasks.append(fetch_driver_line_hours(park, driver_id))
+            supply_results = await asyncio.gather(*supply_tasks, return_exceptions=True)
+            supply_errors = 0
+            for value in supply_results:
+                if isinstance(value, Exception):
+                    supply_errors += 1
+                    continue
+                key, hours = value
+                line_hours_by_driver[key] = hours
+
+            for day_bucket in daily.values():
+                for composite_key, income in income_by_driver.items():
+                    driver = day_bucket["drivers"].get(composite_key)
+                    if driver is not None:
+                        driver["income"] = float(_round_money_decimal(income))
+                        driver["line_hours"] = line_hours_by_driver.get(composite_key, 0.0)
+
+            total_income = sum(income_by_driver.values(), Decimal("0"))
+            couriers_with_income = sum(1 for amount in income_by_driver.values() if amount > 0)
+            total_line_hours = sum(line_hours_by_driver.values())
+            data = {
+                "daily": daily,
+                "errors": errors,
+                "parks_ok": parks_ok,
+                "parks_total": len(PARKS_CONFIG),
+                "income_total": float(_round_money_decimal(total_income)),
+                "couriers_with_income": couriers_with_income,
+                "average_income_per_courier": (
+                    float(_round_money_decimal(total_income / couriers_with_income))
+                    if couriers_with_income else None
+                ),
+                "total_line_hours": round(total_line_hours, 2),
+                "average_income_per_line_hour": (
+                    float(_round_money_decimal(total_income / Decimal(str(total_line_hours))))
+                    if total_line_hours > 0 else None
+                ),
+                "supply_errors": supply_errors,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
         if parks_ok > 0:
             ADMIN_ORDERS_CACHE["ts"] = time.time()
             ADMIN_ORDERS_CACHE["data"] = data
@@ -5888,27 +5998,43 @@ async def _build_orders_admin_text_impl(force_refresh: bool = False) -> str:
     elif not daily:
         lines.append("Сегодня выполненных заказов не найдено.")
     else:
+        income_total = float(data.get("income_total") or 0)
+        avg_income = data.get("average_income_per_courier")
+        avg_hour = data.get("average_income_per_line_hour")
+        lines.extend([
+            f"💰 Доход курьеров: {income_total:,.0f} ₽".replace(",", " "),
+            f"👤 Средний доход на курьера: {float(avg_income):,.0f} ₽".replace(",", " ") if avg_income is not None else "👤 Средний доход на курьера: нет данных",
+            f"⏱ Средний доход за час на линии: {float(avg_hour):,.0f} ₽/ч".replace(",", " ") if avg_hour is not None else "⏱ Средний доход за час на линии: нет данных",
+            f"Курьеров с доходом: {int(data.get('couriers_with_income') or 0)} · суммарно на линии: {float(data.get('total_line_hours') or 0):.1f} ч",
+            "",
+        ])
+        if int(data.get("supply_errors") or 0):
+            lines.append(f"⚠️ Не удалось получить время на линии для {int(data.get('supply_errors') or 0)} курьеров; почасовой показатель рассчитан по доступным данным.")
         for day in sorted(daily.keys(), key=lambda x: datetime.strptime(x, "%d.%m.%Y"), reverse=True):
             bucket = daily[day]
             total_price = float(bucket.get("price") or 0)
             priced = int(bucket.get("priced") or 0)
             count = int(bucket.get("count") or 0)
             price_text = f"{total_price:,.0f} ₽".replace(",", " ") if priced else "нет данных"
-            lines.append(f"📅 {day} — {count} заказов · сумма цен: {price_text}")
+            lines.append(f"📅 {day} — {count} заказов · сумма цен заказов: {price_text}")
             if priced < count:
                 lines.append(f"   ⚠️ Цена получена по {priced} из {count} заказов")
             drivers = bucket.get("drivers") if isinstance(bucket.get("drivers"), dict) else {}
-            for driver in sorted(drivers.values(), key=lambda x: (-int(x.get("count") or 0), str(x.get("name") or ""))):
+            for driver in sorted(
+                drivers.values(),
+                key=lambda x: (-float(x.get("income") or 0), str(x.get("name") or "")),
+            ):
                 d_count = int(driver.get("count") or 0)
-                d_priced = int(driver.get("priced") or 0)
-                d_price = float(driver.get("price") or 0)
-                d_price_text = f"{d_price:,.0f} ₽".replace(",", " ") if d_priced else "цена не указана"
-                lines.append(f"   • {driver.get('name')}: {d_count} зак. · {d_price_text}")
+                d_income = float(driver.get("income") or 0)
+                d_hours = float(driver.get("line_hours") or 0)
+                d_income_text = f"{d_income:,.0f} ₽".replace(",", " ") if d_income > 0 else "нет данных"
+                d_hour_text = f"{d_income / d_hours:,.0f} ₽/ч".replace(",", " ") if d_hours > 0 and d_income > 0 else "нет данных"
+                lines.append(f"   • {driver.get('name')}: {d_count} зак. · доход {d_income_text} · {d_hour_text}")
             lines.append("")
     if data.get("errors"):
-        lines.extend(["⚠️ Не все парки ответили:", *[f"• {item}" for item in data["errors"][:3]]])
+        lines.extend(["⚠️ Не все данные получены:", *[f"• {item}" for item in data["errors"][:3]]])
     lines.append(f"Обновлено: {_fmt_activity_time(data.get('updated_at'))} (МСК).")
-    result = "\n".join(lines);
+    result = "\n".join(lines)
     if len(result) > 3900:
         result = result[:3700] + "\n\n…Список сокращён из-за ограничения Telegram."
     return result
