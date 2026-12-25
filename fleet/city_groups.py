@@ -66,3 +66,32 @@ def normalize_demand_city_key(city_raw: str | None) -> str:
     candidate = re.sub(r"^(?:г(?:ород)?\.?\s+)", "", candidate).strip()
     candidate = re.sub(r"\s+", " ", candidate)
     return candidate.title() if candidate else ""
+
+
+
+def resolve_profile_city_for_order(
+    order: dict,
+    city_by_driver: dict[str, str],
+) -> str:
+    """Resolve the order's courier city from the courier profile, never order city fields.
+
+    The canonical roster profile is preferred because it is also the source used
+    to build the supply-hours denominator. The embedded driver_profile.city is
+    a fallback for orders whose courier is absent from the cached roster.
+    """
+    profile = order.get("driver_profile") or {}
+    if not isinstance(profile, dict):
+        profile = {}
+
+    driver_id = str(
+        profile.get("id")
+        or order.get("driver_id")
+        or order.get("eats_courier_id")
+        or ""
+    ).strip()
+
+    roster_city = normalize_demand_city_key(city_by_driver.get(driver_id, ""))
+    if roster_city:
+        return roster_city
+
+    return normalize_demand_city_key(str(profile.get("city") or ""))
