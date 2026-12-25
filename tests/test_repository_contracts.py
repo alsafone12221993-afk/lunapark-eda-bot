@@ -316,7 +316,7 @@ class RepositoryContracts(unittest.TestCase):
         self.assertIn("build_demand_heatmap_report", command)
         self.assertNotIn("send_broadcast_campaign", command)
         self.assertNotIn("notify_superadmin_about_demand", command)
-        self.assertIn('["demand","Проверка спроса"]', self.admin_js)
+        self.assertIn("['demand','Проверка спроса']", self.admin_js)
         self.assertIn("курьерам ничего не отправляется", self.admin_js)
 
     def test_legacy_demand_approval_cannot_send_courier_messages(self):
