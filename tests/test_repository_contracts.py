@@ -291,33 +291,40 @@ class RepositoryContracts(unittest.TestCase):
         self.assertIn("return await diagnose_postgres_network(DATABASE_URL, logger)", self.bot)
         self.assertIn("from fleet.postgres import diagnose_postgres_network", self.bot)
 
-    def test_admin_demand_monitor_uses_geo_cells_and_short_term_baseline(self):
-        self.assertIn("async def collect_demand_heatmap(", self.bot)
-        self.assertIn("def _demand_geo_cell(", self.bot)
-        self.assertIn("DEMAND_CURRENT_WINDOW_MINUTES = 15", self.bot)
-        self.assertIn("DEMAND_BASELINE_WINDOW_MINUTES = 45", self.bot)
-        self.assertIn("DEMAND_GEO_CELL_KM = 1.5", self.bot)
-        self.assertIn('date_field="booked_at", completed_only=False', self.bot)
-        self.assertIn('order.get("address_from")', self.bot)
-        self.assertIn('order.get("route_points")', self.bot)
-        self.assertIn("def _demand_zone_score(", self.bot)
-        self.assertIn("Индекс объединяет плотность заказов", self.bot)
-        self.assertIn("не официальный коэффициент Яндекса", self.bot)
+    def test_admin_demand_report_is_city_level_and_hourly(self):
+        self.assertIn("async def collect_city_hourly_income_snapshot(", self.bot)
+        self.assertIn("def build_city_hourly_income_report(", self.bot)
+        self.assertIn('"/v2/parks/orders/transactions/list"', self.bot)
+        self.assertIn('"/v2/parks/contractors/supply-hours"', self.bot)
+        self.assertIn('date_field="ended_at",', self.bot)
+        self.assertIn("DEMAND_REPORT_HOURS", self.bot)
+        self.assertIn("income_per_line_hour", self.bot)
+        self.assertIn("Разбивки по районам и геоячейкам нет", self.bot)
+        self.assertNotIn("DEMAND_GEO_CELL_KM", self.bot)
+        self.assertNotIn("def _demand_geo_cell(", self.bot)
 
-    def test_admin_demand_is_manual_only_and_never_broadcasts_to_couriers(self):
-        self.assertNotIn("async def demand_monitor_worker(", self.bot)
-        self.assertNotIn('app["demand_worker"] = asyncio.create_task', self.bot)
+    def test_hourly_income_alerts_are_admin_only_and_deduplicated(self):
+        self.assertIn("async def demand_hourly_monitor_worker(", self.bot)
+        self.assertIn("async def notify_admins_about_hourly_income_spikes(", self.bot)
+        self.assertIn('DEMAND_RATE_RUB_PER_HOUR", "550"', self.bot)
+        notify = self.bot.split("async def notify_admins_about_hourly_income_spikes", 1)[1].split("async def demand_hourly_monitor_worker", 1)[0]
+        self.assertIn('load_admin_config().get("admins")', notify)
+        self.assertIn("DEMAND_HOURLY_ALERTS_FILE", notify)
+        self.assertNotIn("send_broadcast_campaign", notify)
+        self.assertIn('app["demand_hourly_worker"] = asyncio.create_task', self.bot)
+        self.assertIn('"demand_hourly_worker"', self.bot.split("async def on_cleanup", 1)[1].split("def create_app", 1)[0])
+        self.assertIn("['demand','Проверка спроса']", self.admin_js)
+        self.assertIn("только администраторам", self.admin_js)
+
+    def test_city_hourly_manual_demand_entrypoint_does_not_broadcast(self):
         endpoint = self.bot.split('if action == "demand":', 1)[1].split('if action == "users":', 1)[0]
-        self.assertIn("collect_demand_heatmap()", endpoint)
+        self.assertIn("collect_city_hourly_income_snapshot()", endpoint)
+        self.assertIn("build_city_hourly_income_report", endpoint)
         self.assertNotIn("send_broadcast_campaign", endpoint)
-        self.assertNotIn("notify_superadmin_about_demand", endpoint)
         command = self.bot.split('if is_adm and norm_cmd in ("проверить спрос", "спрос"):', 1)[1]
         command = command.split('if is_super and norm_cmd in ("админы", "список админов"):', 1)[0]
-        self.assertIn("build_demand_heatmap_report", command)
+        self.assertIn("build_city_hourly_income_report", command)
         self.assertNotIn("send_broadcast_campaign", command)
-        self.assertNotIn("notify_superadmin_about_demand", command)
-        self.assertIn("['demand','Проверка спроса']", self.admin_js)
-        self.assertIn("курьерам ничего не отправляется", self.admin_js)
 
     def test_legacy_demand_approval_cannot_send_courier_messages(self):
         callback = self.bot.split('if data.startswith("demand_approve:")', 1)[1].split('await answer_callback_query(callback_id, "Кнопка уже неактуальна.")', 1)[0]
