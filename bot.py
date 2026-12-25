@@ -101,12 +101,14 @@ AI_MAX_ANSWERS_PER_HOUR = int(os.getenv("AI_MAX_ANSWERS_PER_HOUR", "8"))
 
 EPHEMERAL_TTL_SEC = int(os.getenv("EPHEMERAL_TTL_SEC", "25"))
 
-SUPERADMIN_ID = os.getenv("SUPERADMIN_ID", "673430213").strip()
+SUPERADMIN_ID = os.getenv("SUPERADMIN_ID", "").strip()
 
-_raw_admins = os.getenv("OPERATOR_ADMIN_IDS", SUPERADMIN_ID).strip()
+_raw_admins = os.getenv("OPERATOR_ADMIN_IDS", "").strip()
 INITIAL_ADMIN_IDS: set[str] = {
-    x.strip() for x in _raw_admins.split(",") if x.strip()
-} | {SUPERADMIN_ID}
+    x.strip() for x in _raw_admins.split(",") if x.strip() and x.strip().isdigit()
+}
+if SUPERADMIN_ID and SUPERADMIN_ID.isdigit():
+    INITIAL_ADMIN_IDS.add(SUPERADMIN_ID)
 
 OPERATOR_CHAT_ID = os.getenv("OPERATOR_CHAT_ID", SUPERADMIN_ID).strip()
 
@@ -1398,6 +1400,11 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger("lunapark_bot")
+if not SUPERADMIN_ID or not SUPERADMIN_ID.isdigit():
+    logger.critical(
+        "SUPERADMIN_ID не задан или некорректен: админ-панель и все административные действия "
+        "заблокированы до указания собственного Telegram ID в BotHost."
+    )
 
 IOS_URL = "https://apps.apple.com/ru/app/%D1%8F%D0%BD%D0%B4%D0%B5%D0%BA%D1%81-%D0%BF%D1%80%D0%BE-%D0%B2%D0%BE%D0%B4%D0%B8%D1%82%D0%B5%D0%BB%D0%B8-%D0%B8-%D0%BA%D1%83%D1%80%D1%8C%D0%B5%D1%80%D1%8B/id1496904594"
 ANDROID_URL = "https://play.google.com/store/apps/details?id=ru.yandex.taximeter&hl=ru"
@@ -2267,7 +2274,14 @@ def load_admin_config() -> dict[str, Any]:
     admins = raw.get("admins")
     if not isinstance(admins, list):
         admins = sorted(INITIAL_ADMIN_IDS)
-    admin_set = {str(x).strip() for x in admins if str(x).strip()} | {SUPERADMIN_ID}
+    # No administrative access is granted until the owner sets SUPERADMIN_ID in BotHost.
+    if not SUPERADMIN_ID or not SUPERADMIN_ID.isdigit():
+        admin_set: set[str] = set()
+    else:
+        admin_set = {
+            str(x).strip() for x in admins
+            if str(x).strip().isdigit() and str(x).strip() != "673430213"
+        } | INITIAL_ADMIN_IDS | {SUPERADMIN_ID}
     period_days = raw.get("period_days", 7)
     try:
         period_days = max(1, min(365, int(period_days)))
@@ -2277,7 +2291,14 @@ def load_admin_config() -> dict[str, Any]:
 
 
 def save_admin_config(cfg: dict[str, Any]) -> None:
-    admin_set = {str(x).strip() for x in (cfg.get("admins") or []) if str(x).strip()} | {SUPERADMIN_ID}
+    admin_set = {
+        str(x).strip() for x in (cfg.get("admins") or [])
+        if str(x).strip().isdigit() and str(x).strip() != "673430213"
+    } | INITIAL_ADMIN_IDS
+    if SUPERADMIN_ID and SUPERADMIN_ID.isdigit():
+        admin_set.add(SUPERADMIN_ID)
+    else:
+        admin_set.clear()
     period_days = cfg.get("period_days", 7)
     try:
         period_days = max(1, min(365, int(period_days)))
@@ -2289,13 +2310,13 @@ def save_admin_config(cfg: dict[str, Any]) -> None:
 def is_superadmin_user(user_id: int | str, chat_id: int | str) -> bool:
     # Only the authenticated Telegram sender may own superadmin privileges.
     candidate = str(user_id).strip()
-    return bool(SUPERADMIN_ID and candidate == SUPERADMIN_ID)
+    return bool(SUPERADMIN_ID and SUPERADMIN_ID.isdigit() and candidate == SUPERADMIN_ID)
 
 
 def is_admin_user(user_id: int | str, chat_id: int | str) -> bool:
     # chat_id is intentionally ignored: group IDs and message context grant no rights.
     candidate = str(user_id).strip()
-    if not candidate.isdigit():
+    if not SUPERADMIN_ID or not SUPERADMIN_ID.isdigit() or not candidate.isdigit():
         return False
     return candidate in set(load_admin_config()["admins"])
 
@@ -2312,8 +2333,13 @@ def set_admin_period_days(days: int) -> int:
 
 
 def add_admin_id(new_id: str) -> list[str]:
+    clean = str(new_id).strip()
+    if not SUPERADMIN_ID or not SUPERADMIN_ID.isdigit():
+        raise ValueError("Сначала задай SUPERADMIN_ID в настройках BotHost.")
+    if not clean.isdigit():
+        raise ValueError("Telegram ID должен состоять только из цифр.")
     cfg = load_admin_config()
-    s = set(cfg["admins"]) | {str(new_id).strip(), SUPERADMIN_ID}
+    s = set(cfg["admins"]) | {clean, SUPERADMIN_ID}
     cfg["admins"] = sorted(x for x in s if x)
     save_admin_config(cfg)
     return cfg["admins"]
@@ -2321,6 +2347,8 @@ def add_admin_id(new_id: str) -> list[str]:
 
 def remove_admin_id(target_id: str) -> tuple[bool, list[str]]:
     clean = str(target_id).strip()
+    if not SUPERADMIN_ID or not SUPERADMIN_ID.isdigit():
+        return False, load_admin_config()["admins"]
     if clean == SUPERADMIN_ID:
         return False, load_admin_config()["admins"]
     cfg = load_admin_config()
