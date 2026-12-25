@@ -46,7 +46,7 @@ from fleet.postgres_workers import (
     postgres_cache_worker as run_postgres_cache_worker,
     postgres_connection_worker as run_postgres_connection_worker,
 )
-from fleet.city_groups import normalize_demand_city_key
+from fleet.city_groups import normalize_demand_city_key, resolve_profile_city_for_order
 from fleet.cache_utils import (
     fleet_cache_entry_timestamp,
     fleet_datetime_from_cache,
@@ -6159,22 +6159,8 @@ def _demand_order_timestamp(order: dict[str, Any]) -> datetime | None:
 
 
 def _demand_order_city(order: dict[str, Any], city_by_driver: dict[str, str]) -> str:
-    profile = order.get("driver_profile") or {}
-    if not isinstance(profile, dict):
-        profile = {}
-    raw = (
-        order.get("eats_courier_city")
-        or order.get("city")
-        or order.get("city_name")
-        or profile.get("city")
-    )
-    city = normalize_demand_city_key(str(raw or ""))
-    if city:
-        return city
-    driver_id = str(
-        profile.get("id") or order.get("driver_id") or order.get("eats_courier_id") or ""
-    ).strip()
-    return city_by_driver.get(driver_id, "")
+    """Assign order income to the courier profile's canonical city group."""
+    return resolve_profile_city_for_order(order, city_by_driver)
 
 
 async def _fetch_order_transactions(

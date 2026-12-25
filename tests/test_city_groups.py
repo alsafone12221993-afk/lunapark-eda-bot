@@ -1,6 +1,6 @@
 import unittest
 
-from fleet.city_groups import normalize_demand_city_key
+from fleet.city_groups import normalize_demand_city_key, resolve_profile_city_for_order
 
 
 class DemandCityGroupingTests(unittest.TestCase):
@@ -35,6 +35,59 @@ class DemandCityGroupingTests(unittest.TestCase):
     def test_unknown_city_is_empty(self):
         self.assertEqual(normalize_demand_city_key(""), "")
         self.assertEqual(normalize_demand_city_key("—"), "")
+
+
+class DemandIncomeCitySourceTests(unittest.TestCase):
+    def test_roster_profile_city_overrides_order_city_fields(self):
+        order = {
+            "city": "Москва",
+            "city_name": "Москва",
+            "eats_courier_city": "Москва",
+            "driver_profile": {"id": "courier-1", "city": "Москва"},
+        }
+        self.assertEqual(
+            resolve_profile_city_for_order(order, {"courier-1": "Одинцово"}),
+            "Московская область",
+        )
+
+    def test_cached_roster_city_is_same_source_as_supply_hours(self):
+        order = {
+            "city": "Москва",
+            "driver_profile": {"id": "courier-2", "city": "Домодедово"},
+        }
+        self.assertEqual(
+            resolve_profile_city_for_order(order, {"courier-2": "Химки"}),
+            "Московская область",
+        )
+
+    def test_embedded_driver_profile_city_is_fallback(self):
+        order = {
+            "city": "Москва",
+            "driver_profile": {"id": "courier-3", "city": "Домодедово"},
+        }
+        self.assertEqual(
+            resolve_profile_city_for_order(order, {}),
+            "Московская область",
+        )
+
+    def test_order_city_is_not_used_without_profile_city(self):
+        order = {
+            "city": "Москва",
+            "city_name": "Москва",
+            "eats_courier_city": "Москва",
+            "driver_id": "courier-4",
+        }
+        self.assertEqual(resolve_profile_city_for_order(order, {}), "")
+
+    def test_driver_id_fallback_finds_roster_profile(self):
+        order = {
+            "city": "Москва",
+            "driver_id": "courier-5",
+        }
+        self.assertEqual(
+            resolve_profile_city_for_order(order, {"courier-5": "Одинцово"}),
+            "Московская область",
+        )
 
 
 if __name__ == "__main__":
