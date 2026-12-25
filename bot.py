@@ -6278,6 +6278,7 @@ async def collect_city_hourly_income_snapshot(
     unknown_city_orders = 0
     missing_time_orders = 0
     transaction_rows_seen: set[str] = set()
+    park_income_totals: dict[str, dict[str, Any]] = {}
 
     async with aiohttp.ClientSession() as session:
         for park in PARKS_CONFIG:
@@ -6460,6 +6461,20 @@ async def collect_city_hourly_income_snapshot(
                 )
                 income_bucket["income"] += amount
                 income_bucket["transactions_count"] += 1
+                park_id = str(order.get("park_id") or "")
+                park_item = park_income_totals.setdefault(
+                    park_id,
+                    {
+                        "park_id": park_id,
+                        "park_name": str((order.get("park") or {}).get("name") or park_id or "Парк"),
+                        "income": Decimal("0"),
+                        "courier_ids": set(),
+                    },
+                )
+                park_item["income"] += amount
+                driver_id = str(order.get("driver_id") or "").strip()
+                if driver_id:
+                    park_item["courier_ids"].add(driver_id)
 
     for city, city_item in cities.items():
         for hour_key, bucket in city_item["hours"].items():
@@ -6561,6 +6576,18 @@ async def collect_city_hourly_income_snapshot(
         key=lambda pair: sum(float(item.get("income") or 0) for item in pair[1]["hours"].values()),
         reverse=True,
     )
+    parks_summary = []
+    for park_item in park_income_totals.values():
+        income_total = float(_round_money_decimal(park_item["income"]))
+        couriers_count = len(park_item["courier_ids"])
+        parks_summary.append({
+            "park_id": park_item["park_id"],
+            "park_name": park_item["park_name"],
+            "income": income_total,
+            "couriers_with_income": couriers_count,
+            "average_income_per_courier": round(income_total / couriers_count, 2) if couriers_count else None,
+        })
+    parks_summary.sort(key=lambda item: item["income"], reverse=True)
     return {
         "updated_at": now_local.isoformat(),
         "hours": [
@@ -6578,6 +6605,7 @@ async def collect_city_hourly_income_snapshot(
         "rate_hour_key": rate_hour_key,
         "threshold_rub_per_hour": DEMAND_RATE_RUB_PER_HOUR,
         "parks_total": len(PARKS_CONFIG),
+        "parks": parks_summary,
         "cities": {
             city: city_item for city, city_item in city_order
         },
@@ -6603,6 +6631,20 @@ def build_city_hourly_income_report(
         f"Порог уведомления: свыше {int(snapshot.get('threshold_rub_per_hour') or DEMAND_RATE_RUB_PER_HOUR)} ₽ за час на линии",
         "",
     ]
+    parks = snapshot.get("parks") or []
+    lines.append("СРЕДНИЙ ДОХОД ПО ПАРКАМ НА КУРЬЕРА")
+    if parks:
+        for park in parks:
+            average = park.get("average_income_per_courier")
+            average_text = _fmt_rub(float(average)) if average is not None else "нет данных"
+            lines.append(
+                f"• {park.get('park_name') or 'Парк'}: общий доход {_fmt_rub(float(park.get('income') or 0))} "
+                f"· курьеров с доходом {int(park.get('couriers_with_income') or 0)} "
+                f"· средний доход на курьера {average_text}"
+            )
+    else:
+        lines.append("За период нет подтверждённых доходных транзакций по паркам.")
+    lines.append("")
     cities = snapshot.get("cities") or {}
     if not cities:
         lines.append("За период не найдено выполненных заказов с определённым городом.")
