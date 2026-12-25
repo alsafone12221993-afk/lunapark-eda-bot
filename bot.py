@@ -3,6 +3,7 @@ import hashlib
 from email.utils import parsedate_to_datetime
 import hmac
 import json
+import math
 import logging
 import os
 import random
@@ -47,6 +48,7 @@ from fleet.postgres_workers import (
     postgres_connection_worker as run_postgres_connection_worker,
 )
 from fleet.city_groups import normalize_demand_city_key, resolve_profile_city_for_order
+from fleet.recommendations import build_city_shift_recommendations
 from fleet.slot_notifications import (
     DEFAULT_SLOT_NOTIFICATIONS_ENABLED,
     SLOT_EXIT_CONFIRMATION_SECONDS,
@@ -442,6 +444,7 @@ EPHEMERAL_MSGS_FILE = _data_file("ephemeral_messages.json")
 ADMIN_CONFIG_FILE = _data_file("admin_config.json")
 PENDING_DEMANDS_FILE = _data_file("pending_demands.json")
 DEMAND_HOURLY_ALERTS_FILE = _data_file("demand_hourly_alerts.json")
+CITY_RECOMMENDATION_HISTORY_FILE = _data_file("city_hourly_recommendations.json")
 AUTH_GUARD_FILE = _data_file("auth_guard.json")
 PHONE_OWNERS_FILE = _data_file("phone_owners.json")
 BOT_ACTIVITY_FILE = _data_file("bot_user_activity.json")
@@ -1618,10 +1621,14 @@ def kb_edit_field_choice(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def kb_courier_cabinet(show_bonus: bool = True) -> dict[str, Any]:
-    # Mini App replaces the old persistent courier keyboard.
-    # This removes keyboards already cached by Telegram for existing users too.
+    # Keep a persistent Telegram Web App entry in the chat keyboard.
     if MINI_APP_URL:
-        return {"remove_keyboard": True}
+        keyboard = _reply_kb([[
+            {"text": "📱 Открыть личный кабинет", "web_app": {"url": MINI_APP_URL}}
+        ]])
+        keyboard["is_persistent"] = True
+        keyboard["input_field_placeholder"] = "Открыть личный кабинет"
+        return keyboard
 
     # Fallback for deployments where Mini App is not configured.
     rows: list[list[str | dict[str, Any]]] = []
@@ -1642,7 +1649,6 @@ def kb_courier_cabinet(show_bonus: bool = True) -> dict[str, Any]:
             ["🤖 ИИ-помощник", "❓ Помощь"],
             ["📚 Как работать курьеру"],
         ])
-    rows.append(["🔔 Уведомления о смене"])
     rows.append(["⬅️ В начало"])
     return _reply_kb(rows)
 
@@ -6310,6 +6316,8 @@ async def collect_demand_snapshot(force_refresh: bool = True) -> tuple[dict[str,
 
 
 DEMAND_REPORT_HOURS = max(3, min(24, int(os.getenv("DEMAND_REPORT_HOURS", "8"))))
+_CITY_RECOMMENDATION_HISTORY_LOCK = asyncio.Lock()
+_CITY_RECOMMENDATION_HISTORY_DAYS = 42
 DEMAND_MAX_SUPPLY_PROFILES = 250
 DEMAND_HOURLY_MONITOR_START_DELAY_SEC = 45
 
@@ -6954,6 +6962,85 @@ async def notify_admins_about_hourly_income_spikes(
     return delivered_alerts
 
 
+async def persist_city_recommendation_snapshot(snapshot: dict[str, Any]) -> int:
+    """Persist one quality-checked completed city-hour for shift recommendations."""
+    hour_key = str(snapshot.get("rate_hour_key") or "").strip()
+    if not hour_key:
+        return 0
+    try:
+        hour_start = datetime.fromisoformat(hour_key)
+        if hour_start.tzinfo is None:
+            hour_start = hour_start.replace(tzinfo=MSK_TZ)
+        hour_start_utc = hour_start.astimezone(timezone.utc)
+    except (TypeError, ValueError):
+        logger.warning("Recommendation history: invalid hour key=%s", hour_key)
+        return 0
+
+    now_utc = datetime.now(timezone.utc)
+    cutoff = now_utc - timedelta(days=_CITY_RECOMMENDATION_HISTORY_DAYS)
+    saved = 0
+    async with _CITY_RECOMMENDATION_HISTORY_LOCK:
+        history = _read_json(CITY_RECOMMENDATION_HISTORY_FILE, {})
+        if not isinstance(history, dict):
+            history = {}
+        observations = history.get("observations")
+        if not isinstance(observations, dict):
+            observations = {}
+
+        for city, city_item in (snapshot.get("cities") or {}).items():
+            hours = city_item.get("hours") if isinstance(city_item, dict) else {}
+            bucket = hours.get(hour_key) if isinstance(hours, dict) else None
+            if not isinstance(bucket, dict) or not bucket.get("supply_data_complete"):
+                continue
+            try:
+                income_per_hour = float(bucket.get("income_per_line_hour"))
+                supply_hours = float(bucket.get("supply_hours") or 0)
+                orders = int(bucket.get("orders") or 0)
+                coverage = float(bucket.get("transaction_coverage_pct") or 0)
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(income_per_hour) and math.isfinite(supply_hours)):
+                continue
+            if supply_hours <= 0 or (orders > 0 and coverage < 80):
+                continue
+            city_key = normalize_demand_city_key(str(city))
+            if not city_key:
+                continue
+
+            observation_key = f"{city_key}|{hour_start_utc.isoformat(timespec='seconds')}"
+            observations[observation_key] = {
+                "city": city_key,
+                "hour_start_utc": hour_start_utc.isoformat(timespec="seconds"),
+                "income_per_line_hour": round(income_per_hour, 2),
+                "income": round(float(bucket.get("income") or 0), 2),
+                "orders": orders,
+                "couriers_on_line": int(bucket.get("couriers_on_line") or 0),
+                "supply_hours": round(supply_hours, 4),
+                "transaction_coverage_pct": round(coverage, 1),
+            }
+            saved += 1
+
+        retained = {}
+        for key, item in observations.items():
+            if not isinstance(item, dict):
+                continue
+            raw_dt = item.get("hour_start_utc")
+            try:
+                parsed = datetime.fromisoformat(str(raw_dt).replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+            except (TypeError, ValueError):
+                continue
+            if parsed.astimezone(timezone.utc) >= cutoff:
+                retained[str(key)] = item
+
+        history["version"] = 1
+        history["observations"] = retained
+        history["updated_at"] = now_utc.isoformat(timespec="seconds")
+        _write_json(CITY_RECOMMENDATION_HISTORY_FILE, history)
+    return saved
+
+
 async def demand_hourly_monitor_worker() -> None:
     logger.info(
         "City hourly income monitor started: alert threshold >%s RUB per courier line-hour",
@@ -6963,10 +7050,12 @@ async def demand_hourly_monitor_worker() -> None:
     while True:
         try:
             snapshot, errors = await collect_city_hourly_income_snapshot(hours=2)
+            observations_saved = await persist_city_recommendation_snapshot(snapshot)
             alerts = await notify_admins_about_hourly_income_spikes(snapshot)
             logger.info(
-                "City hourly income monitor completed: cities=%s alerts=%s api_warnings=%s",
+                "City hourly income monitor completed: cities=%s recommendation_observations=%s alerts=%s api_warnings=%s",
                 len(snapshot.get("cities") or {}),
+                observations_saved,
                 alerts,
                 len(errors),
             )
@@ -7105,32 +7194,25 @@ def _pick_courier_greeting(chat_id: int | str) -> str:
 
 
 async def show_courier_welcome(chat_id: int | str, driver: dict[str, Any]) -> None:
-    if MINI_APP_URL:
-        await tg_send_text(
-            chat_id,
-            "✅ Меню курьера обновлено. Все разделы теперь доступны в личном кабинете.",
-            reply_markup={"remove_keyboard": True},
-        )
     await _ensure_park_added_at(chat_id, driver)
     first_name = _short_first_name(driver.get("full_name") or "друг")
     show_bonus = await should_show_bonus_button(chat_id, driver)
     greeting = _pick_courier_greeting(chat_id).format(name=first_name)
     cabinet_hint = (
-        "Нажми «📱 Открыть личный кабинет» под этим сообщением. Внутри найдёшь баланс, статистику заказов, доход, километраж, корректировки и бонусы."
+        "Личный кабинет всегда доступен через постоянную кнопку «📱 Открыть личный кабинет» внизу чата или через меню Telegram."
         if MINI_APP_URL else
         "Для статистики нажми «📊 Моя статистика», для баланса — «💰 Доход в парке», для корректировок — «⚖️ Корректировки». Остальные разделы тоже есть в меню ниже."
     )
     greeting = greeting + "\n\n" + cabinet_hint
 
-    # После подтверждения профиля стартовая клавиатура уже удалена.
-    if MINI_APP_URL:
-        cabinet_row: list[dict[str, Any]] = [
-            {"text": "📱 Открыть личный кабинет", "web_app": {"url": MINI_APP_URL}}
-        ]
-        cabinet_row.append({"text": "🔔 Уведомления о смене", "callback_data": "slot_notify:settings"})
-        if is_admin_user(chat_id, chat_id):
-            cabinet_row.append({"text": "← К старту", "callback_data": "cabinet_back_start"})
-        reply_markup = {"inline_keyboard": [cabinet_row]}
+    if MINI_APP_URL and WAZZUP_ENABLED:
+        # Wazzup cannot launch Telegram Web Apps from a reply-keyboard button;
+        # use a URL button that remains attached to the welcome message.
+        reply_markup = {
+            "inline_keyboard": [[
+                {"text": "📱 Открыть личный кабинет", "url": MINI_APP_URL}
+            ]]
+        }
     else:
         reply_markup = kb_courier_cabinet(show_bonus=show_bonus)
 
@@ -10631,6 +10713,9 @@ async def handle_miniapp_bootstrap(request: web.Request) -> web.Response:
                 "days_left": None,
                 "status_text": "",
             },
+            "settings": {
+                "slot_notifications_enabled": slot_notifications_enabled(latest_user_record),
+            },
             "links": {
                 "support": SUPPORT_CHAT_URL,
                 "courier_chat": LUNAPARK_CHAT_URL,
@@ -10918,6 +11003,63 @@ async def handle_miniapp_monthly_history(request: web.Request) -> web.Response:
                 "error": "temporarily_unavailable",
                 "message": "Не удалось получить сохранённые итоги по месяцам.",
             },
+            status=503,
+            headers={"Cache-Control": "no-store"},
+        )
+
+
+async def handle_miniapp_settings(request: web.Request) -> web.Response:
+    try:
+        chat_id, _telegram_user, _user_record, _driver, _park, _session, payload = await _miniapp_context(request)
+        action = str(payload.get("action") or "").strip().lower()
+        if action != "slot_notifications":
+            raise MiniAppRequestError(400, "invalid_action", "Неизвестная настройка.")
+        enabled = payload.get("enabled")
+        if not isinstance(enabled, bool):
+            raise MiniAppRequestError(400, "invalid_setting", "Некорректное значение настройки уведомлений.")
+        if not await set_slot_notifications_enabled(chat_id, enabled):
+            raise MiniAppRequestError(409, "profile_not_linked", "Не удалось сохранить настройку. Проверь привязку профиля курьера.")
+        record = get_user_record(chat_id)
+        return web.json_response(
+            {"ok": True, "settings": {"slot_notifications_enabled": slot_notifications_enabled(record)}},
+            headers={"Cache-Control": "no-store"},
+        )
+    except MiniAppRequestError as exc:
+        return _miniapp_error_response(exc)
+    except Exception:
+        logger.exception("Mini App settings: непредвиденная ошибка")
+        return web.json_response(
+            {"ok": False, "error": "temporarily_unavailable", "message": "Не удалось сохранить настройку. Попробуй ещё раз."},
+            status=503,
+            headers={"Cache-Control": "no-store"},
+        )
+
+
+async def handle_miniapp_recommendation(request: web.Request) -> web.Response:
+    try:
+        _chat_id, _telegram_user, _user_record, driver, _park, _session, _payload = await _miniapp_context(request)
+        city = normalize_demand_city_key(str(driver.get("city") or ""))
+        if not city:
+            recommendation = {
+                "available": False,
+                "city": "",
+                "message": "Не удалось определить город по профилю Яндекс Про. Проверь город в профиле или обратись в поддержку.",
+            }
+        else:
+            history = _read_json(CITY_RECOMMENDATION_HISTORY_FILE, {})
+            observations = history.get("observations") if isinstance(history, dict) else {}
+            rows = list(observations.values()) if isinstance(observations, dict) else []
+            recommendation = build_city_shift_recommendations(city, rows)
+        return web.json_response(
+            {"ok": True, "recommendation": recommendation},
+            headers={"Cache-Control": "no-store"},
+        )
+    except MiniAppRequestError as exc:
+        return _miniapp_error_response(exc)
+    except Exception:
+        logger.exception("Mini App recommendation: непредвиденная ошибка")
+        return web.json_response(
+            {"ok": False, "error": "temporarily_unavailable", "message": "Не удалось рассчитать время выхода на линию. Попробуй позже."},
             status=503,
             headers={"Cache-Control": "no-store"},
         )
@@ -11597,10 +11739,10 @@ async def on_startup(app: web.Application) -> None:
                     menu_result = await tg_api(
                         session,
                         "setChatMenuButton",
-                        {"menu_button": {"type": "default"}},
+                        {"menu_button": {"type": "web_app", "text": "Кабинет", "web_app": {"url": MINI_APP_URL}}},
                     )
                 if menu_result.get("ok"):
-                    logger.info("Telegram Mini App: отдельная кнопка меню отключена; используются кнопки статистики и дохода")
+                    logger.info("Telegram Mini App: постоянная кнопка меню открывает личный кабинет")
                 else:
                     logger.warning("Telegram Mini App: не удалось сбросить отдельную кнопку меню: %s", menu_result.get("description"))
             except Exception as exc:
@@ -11681,6 +11823,8 @@ def create_app() -> web.Application:
     app.router.add_post("/api/miniapp/bootstrap", handle_miniapp_bootstrap)
     app.router.add_post("/api/miniapp/stats", handle_miniapp_stats)
     app.router.add_post("/api/miniapp/monthly-history", handle_miniapp_monthly_history)
+    app.router.add_post("/api/miniapp/settings", handle_miniapp_settings)
+    app.router.add_post("/api/miniapp/recommendation", handle_miniapp_recommendation)
     app.router.add_post("/api/miniapp/adjustments", handle_miniapp_adjustments)
     app.router.add_post("/api/miniapp/ask", handle_miniapp_ask)
     app.router.add_get("/health", handle_health)
