@@ -266,7 +266,7 @@ class RepositoryContracts(unittest.TestCase):
 
     def test_miniapp_refresh_and_back_navigation(self):
         self.assertIn("void loadStats(false)", self.app_js)
-        self.assertIn("5 * 60 * 1000", self.app_js)
+        self.assertIn("2 * 60 * 1000", self.app_js)
         self.assertIn("refreshOpenCabinet", self.app_js)
         self.assertIn("tg.BackButton.onClick", self.app_js)
         self.assertIn('data-action="back"', self.app_js)
