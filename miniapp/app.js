@@ -25,7 +25,12 @@
     statsError: null,
     lastDataRefreshAt: 0,
     autoRefreshing: false,
-    autoRefreshError: null
+    autoRefreshError: null,
+    settingsSaving: false,
+    settingsError: null,
+    recommendation: null,
+    recommendationLoading: false,
+    recommendationError: null
   };
 
   const GUIDE_TOPICS = [
@@ -207,6 +212,41 @@
     render();
   }
 
+  async function loadRecommendation() {
+    state.view = "recommendation";
+    state.recommendationLoading = true;
+    state.recommendationError = null;
+    render();
+    try {
+      const result = await requestApi("/api/miniapp/recommendation");
+      state.recommendation = result.recommendation || {};
+    } catch (error) {
+      state.recommendationError = error;
+    }
+    state.recommendationLoading = false;
+    render();
+  }
+
+  async function toggleNotifications() {
+    if (state.settingsSaving) return;
+    const current = !((state.data.settings || {}).slot_notifications_enabled === false);
+    state.settingsSaving = true;
+    state.settingsError = null;
+    render();
+    try {
+      const result = await requestApi("/api/miniapp/settings", {
+        action: "slot_notifications",
+        enabled: !current
+      });
+      state.data.settings = result.settings || { slot_notifications_enabled: !current };
+    } catch (error) {
+      state.settingsError = error.message || "Не удалось сохранить настройку.";
+    } finally {
+      state.settingsSaving = false;
+      render();
+    }
+  }
+
   async function loadAdjustments() {
     state.view = "adjustments";
     state.adjustmentsLoading = true;
@@ -250,9 +290,9 @@
 
   function navigateBack() {
     const returnedFromAdjustments = state.view === "adjustments";
-    if (returnedFromAdjustments) {
+    if (returnedFromAdjustments || state.view === "recommendation") {
       state.view = "home";
-      state.statsLoaded = false;
+      if (returnedFromAdjustments) state.statsLoaded = false;
     } else if (state.view === "guide") {
       state.view = "help";
     } else {
@@ -264,7 +304,7 @@
 
   function syncTelegramBackButton() {
     if (!tg || !tg.BackButton) return;
-    const hasBack = state.view === "adjustments" || state.view === "guide";
+    const hasBack = state.view === "adjustments" || state.view === "guide" || state.view === "recommendation";
     try {
       if (hasBack) tg.BackButton.show();
       else tg.BackButton.hide();
@@ -272,7 +312,7 @@
   }
 
   function renderTopbar() {
-    const hasBack = state.view === "adjustments" || state.view === "guide";
+    const hasBack = state.view === "adjustments" || state.view === "guide" || state.view === "recommendation";
     const action = hasBack
       ? '<button class="back-button" data-action="back" aria-label="Назад">← <span>Назад</span></button>'
       : '<button class="icon-button" data-action="refresh" aria-label="Обновить">↻</button>';
@@ -348,6 +388,7 @@
       '<section class="section"><div class="section-head"><h2>Быстрый доступ</h2></div><div class="quick-grid">' +
       '<button class="quick-card" data-action="adjustments"><span class="quick-icon">⚖️</span><span class="quick-title">Корректировки</span></button>' +
       '<button class="quick-card" data-tab="stats"><span class="quick-icon">📊</span><span class="quick-title">Статистика</span></button>' +
+      '<button class="quick-card" data-action="load-recommendation"><span class="quick-icon">🕒</span><span class="quick-title">Когда выйти на линию</span></button>' +
       '<button class="quick-card" data-tab="profile"><span class="quick-icon">👤</span><span class="quick-title">Мой профиль</span></button>' +
       '<button class="quick-card" data-tab="help"><span class="quick-icon">🤖</span><span class="quick-title">ИИ-помощник</span></button>' +
       '<button class="quick-card" data-tab="help"><span class="quick-icon">📚</span><span class="quick-title">Обучение</span></button>' +
@@ -430,6 +471,7 @@
     const d = state.data;
     const p = d.profile || {};
     const links = d.links || {};
+    const notificationsEnabled = !((d.settings || {}).slot_notifications_enabled === false);
     return renderTopbar() + '<h1 class="view-title">Мой профиль</h1>' +
       '<div class="profile-card"><div class="profile-identity"><div class="avatar">' + escapeHtml(initials(p.name)) + '</div>' +
       '<div><div class="profile-name">' + escapeHtml(p.name || "Курьер") + '</div><div class="profile-sub">' + escapeHtml(p.park_name || "Лунапарк") + '</div></div></div>' +
@@ -437,6 +479,12 @@
       '<div class="profile-line"><span>Формат доставки</span><span>' + escapeHtml(p.vehicle || "—") + '</span></div>' +
       '<div class="profile-line"><span>Статус профиля</span><span>' + escapeHtml(p.status || "—") + '</span></div>' +
       '<div class="profile-line"><span>Телефон</span><span>' + escapeHtml(p.phone_masked || "—") + '</span></div></div>' +
+      '<section class="section"><div class="section-head"><h2>Уведомления</h2></div><div class="setting-card">' +
+      '<div class="setting-copy"><strong>Отчёт после ухода с линии</strong><span>Сообщение приходит после подтверждения ухода с линии: ожидание 20 минут и повторная проверка.</span></div>' +
+      '<button class="setting-toggle ' + (notificationsEnabled ? 'enabled' : '') + '" data-action="toggle-notifications" aria-pressed="' + (notificationsEnabled ? 'true' : 'false') + '" ' +
+      (state.settingsSaving ? 'disabled' : '') + '>' + (state.settingsSaving ? 'Сохраняем…' : (notificationsEnabled ? 'Включены' : 'Отключены')) + '</button>' +
+      (state.settingsError ? '<div class="info-note">' + escapeHtml(state.settingsError) + '</div>' : '') +
+      '</div></section>' +
       '<div class="link-stack">' +
       '<a class="action-link" href="' + escapeHtml(links.support || "#") + '" target="_blank" rel="noopener">Написать в поддержку <span>↗</span></a>' +
       '<a class="action-link" href="' + escapeHtml(links.courier_chat || "#") + '" target="_blank" rel="noopener">Чат курьеров <span>↗</span></a>' +
@@ -511,6 +559,41 @@
     }
   }
 
+  function renderRecommendation() {
+    const topbar = renderTopbar();
+    if (state.recommendationLoading) {
+      return topbar + '<h1 class="view-title">Когда лучше выйти на линию</h1><div class="empty-state"><span class="loading-mark">↻</span><br>Анализируем историю города…</div>';
+    }
+    if (state.recommendationError) {
+      return topbar + '<h1 class="view-title">Когда лучше выйти на линию</h1><div class="error-state"><h2>Не удалось рассчитать рекомендацию</h2><p>' +
+        escapeHtml(state.recommendationError.message || "Попробуй ещё раз.") +
+        '</p><button class="primary-button" data-action="load-recommendation">Повторить</button></div>';
+    }
+    const rec = state.recommendation || {};
+    if (!rec.available) {
+      return topbar + '<h1 class="view-title">Когда лучше выйти на линию</h1>' +
+        '<div class="empty-state">' + escapeHtml(rec.message || "Истории пока недостаточно для рекомендации.") +
+        '<div class="info-note">Бот собирает фактические показатели дохода на час линии по твоему городу. Для надёжного результата нужны повторяющиеся наблюдения за несколько недель.</div>' +
+        '<button class="primary-button" data-action="load-recommendation">Обновить рекомендацию</button></div>';
+    }
+    const options = (rec.options || []).map(function (item, index) {
+      const label = index === 0 ? "Лучший вариант" : "Альтернативный вариант";
+      return '<div class="recommendation-card"><div class="recommendation-card-head"><strong>' + escapeHtml(label) +
+        '</strong><span>' + escapeHtml(number(item.observed_days)) + ' дней в истории</span></div>' +
+        '<div class="recommendation-time">' + escapeHtml(item.start_label) + '–' + escapeHtml(item.end_label) + '</div>' +
+        '<div class="recommendation-metric">≈ ' + escapeHtml(money(item.avg_income_per_line_hour)) + ' за час на линии</div>' +
+        '<div class="recommendation-caption">В среднем ' + escapeHtml(number(item.avg_orders_per_shift, 1)) + ' заказов за такой период по истории</div></div>';
+    }).join("");
+    return topbar + '<h1 class="view-title">Когда лучше выйти на линию</h1>' +
+      '<div class="recommendation-intro"><div class="recommendation-city">📍 ' + escapeHtml(rec.city) + '</div>' +
+      '<div class="recommendation-date">' + escapeHtml(rec.weekday) + ', ' + escapeHtml(rec.target_date_label) + ' · смена ' +
+      escapeHtml(number(rec.shift_hours)) + ' часа</div></div>' +
+      '<div class="recommendation-list">' + options + '</div>' +
+      '<div class="info-note">' + escapeHtml(rec.note || "Оценка построена на фактической статистике города.") + '</div>' +
+      (rec.timezone_fallback ? '<div class="info-note">Часовой пояс города не удалось определить точно. Время указано по Москве.</div>' : '') +
+      '<button class="primary-button" data-action="load-recommendation">Обновить расчёт</button>';
+  }
+
   function renderAdjustments() {
     const topbar = renderTopbar();
     if (state.adjustmentsLoading) {
@@ -563,6 +646,7 @@
     else if (state.view === "help") html = renderHelp();
     else if (state.view === "guide") html = renderGuide();
     else if (state.view === "adjustments") html = renderAdjustments();
+    else if (state.view === "recommendation") html = renderRecommendation();
     root.innerHTML = html + renderNav();
     if (state.refreshing) root.classList.add("refreshing");
     else root.classList.remove("refreshing");
@@ -625,6 +709,14 @@
     }
     if (control.dataset.action === "load-stats") {
       await loadStats(true);
+      return;
+    }
+    if (control.dataset.action === "load-recommendation") {
+      await loadRecommendation();
+      return;
+    }
+    if (control.dataset.action === "toggle-notifications") {
+      await toggleNotifications();
       return;
     }
     if (control.dataset.action === "adjustments") {

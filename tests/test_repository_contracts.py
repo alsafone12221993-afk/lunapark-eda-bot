@@ -89,10 +89,11 @@ class RepositoryContracts(unittest.TestCase):
 
     def test_single_cabinet_entry_button(self):
         self.assertIn('"text": "📱 Открыть личный кабинет"', self.bot)
+        self.assertIn('"web_app": {"url": MINI_APP_URL}', self.bot)
+        self.assertIn('"type": "web_app", "text": "Кабинет"', self.bot)
         self.assertNotIn('Открой личный кабинет: здесь твой баланс', self.bot)
         self.assertIn('async def show_courier_welcome', self.bot)
         self.assertNotIn("Выбери раздел личного кабинета:", self.bot)
-        self.assertIn('callback_data": "cabinet_back_start"', self.bot)
 
     def test_admin_permissions_use_only_authenticated_telegram_user_id(self):
         admin_check = self.bot.split("def is_admin_user(", 1)[1].split("def get_admin_period_days(", 1)[0]
@@ -362,10 +363,13 @@ class RepositoryContracts(unittest.TestCase):
         self.assertIn('id: "referral"', self.app_js)
         self.assertIn('data-guide="referral"', self.app_js)
 
-    def test_linked_courier_start_keyboard_is_removed(self):
-        self.assertIn('reply_markup={"remove_keyboard": True}', self.bot)
-        self.assertIn('record.get("driver_id")', self.bot)
-        self.assertIn('📱 Открыть личный кабинет', self.bot)
+    def test_linked_courier_start_keyboard_keeps_cabinet_entry(self):
+        self.assertIn('keyboard["is_persistent"] = True', self.bot)
+        self.assertIn('"web_app": {"url": MINI_APP_URL}', self.bot)
+        self.assertIn('"type": "web_app", "text": "Кабинет"', self.bot)
+        welcome = self.bot.split("async def show_courier_welcome(", 1)[1].split("def _support_inline_kb(", 1)[0]
+        self.assertNotIn('reply_markup={"remove_keyboard": True}', welcome)
+        self.assertIn('📱 Открыть личный кабинет', welcome)
 
     def test_background_sync_and_database_tables(self):
         self.assertIn("fleet_courier_sync_worker", self.bot)
