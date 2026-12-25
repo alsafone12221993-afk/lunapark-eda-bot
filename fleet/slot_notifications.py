@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any
 
 DEFAULT_SLOT_NOTIFICATIONS_ENABLED = True
@@ -56,7 +56,6 @@ def observe_slot_status(
     observed_at = now_aware.astimezone(timezone.utc).isoformat(timespec="seconds")
     status = normalize_slot_work_status(work_status)
     state["last_status"] = status
-    state["last_observed_at"] = observed_at
 
     if status == "working":
         if not state.get("started_at"):
