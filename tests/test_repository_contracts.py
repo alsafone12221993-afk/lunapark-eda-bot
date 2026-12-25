@@ -118,6 +118,19 @@ class RepositoryContracts(unittest.TestCase):
         self.assertIn('data-action="start"', self.admin_js)
         self.assertIn('tg.close()', self.admin_js)
 
+    def test_net_income_maps_fleet_fee_category_groups(self):
+        self.assertIn('"/v2/parks/transactions/categories/list"', self.bot)
+        self.assertIn('category_groups.get(category_id)', self.bot)
+        self.assertIn('"platform_fees"', self.bot)
+        self.assertIn('"partner_fees"', self.bot)
+        self.assertIn('"is_affecting_driver_balance": True', self.bot)
+
+    def test_admin_init_data_has_shorter_replay_window(self):
+        self.assertIn("max_age_sec: int | None = None", self.bot)
+        self.assertIn('ADMIN_MINI_APP_MAX_INIT_AGE_SEC", "900"', self.bot)
+        self.assertIn("max_age_sec=admin_max_age", self.bot)
+        self.assertIn("now_ts - auth_date > allowed_age", self.bot)
+
     def test_income_uses_signed_tax_and_commission_transactions_to_kopecks(self):
         self.assertIn('Decimal("0.01")', self.bot)
         self.assertIn("ROUND_HALF_UP", self.bot)
