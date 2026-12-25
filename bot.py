@@ -5518,34 +5518,21 @@ async def handle_telegram_callback(update: dict[str, Any]) -> None:
         return
 
     if data.startswith("slot_notify:"):
-        if str(sender_id) != str(chat_id):
-            await answer_callback_query(callback_id, "Настройка доступна только владельцу чата.", True)
-            return
-        record = get_user_record(sender_id)
-        if not (record.get("park_id") and record.get("driver_id") and record.get("phone")):
-            await answer_callback_query(callback_id, "Сначала привяжи профиль курьера через «✅ Уже курьер».", True)
-            return
-        action = data.split(":", 1)[1]
-        if action in ("on", "off"):
-            enabled = action == "on"
-            if not await set_slot_notifications_enabled(sender_id, enabled):
-                await answer_callback_query(callback_id, "Не удалось сохранить настройку. Попробуй ещё раз.", True)
-                return
-            answer = "Уведомления включены." if enabled else "Уведомления отключены."
-        else:
-            enabled = slot_notifications_enabled(record)
-            answer = "Уведомления включены." if enabled else "Уведомления отключены."
-        await answer_callback_query(callback_id, answer)
+        await answer_callback_query(
+            callback_id,
+            "Настройки уведомлений теперь находятся в личном кабинете Mini App → Профиль.",
+            True,
+        )
         if message_id:
             try:
                 async with aiohttp.ClientSession() as session:
                     await tg_api(session, "editMessageReplyMarkup", {
                         "chat_id": chat_id,
                         "message_id": message_id,
-                        "reply_markup": slot_notification_keyboard(enabled),
+                        "reply_markup": {"inline_keyboard": []},
                     })
             except Exception:
-                logger.debug("Не удалось обновить кнопку уведомлений chat_id=%s", chat_id)
+                logger.debug("Не удалось убрать старую кнопку уведомлений chat_id=%s", chat_id)
         return
 
     if not is_admin_user(sender_id, chat_id):
@@ -8359,21 +8346,14 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
     slot_action = raw_text.strip().casefold()
     if slot_action in {
         "/notifications", "уведомления о смене", "🔔 уведомления о смене",
-        "slot_notify:settings",
+        "slot_notify:settings", "🔕 отключить уведомления", "slot_notify:off",
+        "отключить уведомления", "🔔 включить уведомления", "slot_notify:on",
+        "включить уведомления",
     }:
-        await show_slot_notification_settings(chat_id)
-        return
-    if slot_action in {"🔕 отключить уведомления", "slot_notify:off", "отключить уведомления"}:
-        if not await set_slot_notifications_enabled(chat_id, False):
-            await tg_send_text(chat_id, "Не удалось изменить настройку. Проверь, что профиль курьера привязан.")
-        else:
-            await tg_send_text(chat_id, "🔕 Уведомления об окончании слота отключены. Включить их можно в разделе «Уведомления о смене».")
-        return
-    if slot_action in {"🔔 включить уведомления", "slot_notify:on", "включить уведомления"}:
-        if not await set_slot_notifications_enabled(chat_id, True):
-            await tg_send_text(chat_id, "Не удалось изменить настройку. Проверь, что профиль курьера привязан.")
-        else:
-            await tg_send_text(chat_id, "🔔 Уведомления об окончании слота снова включены.")
+        await tg_send_text(
+            chat_id,
+            "Настройки уведомлений доступны в личном кабинете Mini App: открой «Профиль» → «Уведомления».",
+        )
         return
 
     if raw_text.startswith("/addadmin"):
@@ -11235,12 +11215,6 @@ async def wazzup_register_webhook() -> None:
         logger.exception("Wazzup: ошибка при обновлении адреса вебхука")
 
 
-def slot_notification_keyboard(enabled: bool) -> dict[str, Any]:
-    label = "🔕 Отключить уведомления" if enabled else "🔔 Включить уведомления"
-    action = "off" if enabled else "on"
-    return {"inline_keyboard": [[{"text": label, "callback_data": f"slot_notify:{action}"}]]}
-
-
 async def set_slot_notifications_enabled(chat_id: int | str, enabled: bool) -> bool:
     key = str(chat_id)
     async with _FILE_LOCKS["users_db"]:
@@ -11256,22 +11230,6 @@ async def set_slot_notifications_enabled(chat_id: int | str, enabled: bool) -> b
         users[key] = record
         _write_json(USERS_FILE, users)
     return True
-
-
-async def show_slot_notification_settings(chat_id: int | str) -> None:
-    record = get_user_record(chat_id)
-    if not (record.get("park_id") and record.get("driver_id") and record.get("phone")):
-        await tg_send_text(chat_id, "Чтобы настроить уведомления, сначала привяжи профиль курьера через «✅ Уже курьер».")
-        return
-    enabled = slot_notifications_enabled(record)
-    status = "включены" if enabled else "отключены"
-    await tg_send_text(
-        chat_id,
-        f"🔔 Уведомления об окончании слота {status}.\n\n"
-        "Сообщение приходит после подтверждения, что ты действительно ушёл с линии: система ждёт 20 минут и перепроверяет статус. "
-        "Если за это время ты вернёшься на линию, уведомление не отправляется.",
-        reply_markup=slot_notification_keyboard(enabled),
-    )
 
 
 def _save_slot_notification_states(states: dict[str, Any]) -> None:
@@ -11522,14 +11480,12 @@ async def _process_courier_slot_status(job: dict[str, Any], driver: dict[str, An
                     send_result = await wazzup_send_message(
                         telegram_id,
                         report_text,
-                        reply_markup=slot_notification_keyboard(True),
                     )
                     delivered = bool(send_result.get("ok"))
                 else:
                     message_id = await tg_send_text(
                         telegram_id,
                         report_text,
-                        reply_markup=slot_notification_keyboard(True),
                         telegram_only=True,
                     )
                     delivered = bool(message_id)
