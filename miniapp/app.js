@@ -85,7 +85,7 @@
 
   function money(value) {
     if (value === null || value === undefined || !Number.isFinite(Number(value))) return "—";
-    return new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 0 }).format(Number(value)) + " ₽";
+    return new Intl.NumberFormat("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(Number(value)) + " ₽";
   }
 
   function number(value, digits) {
@@ -314,12 +314,12 @@
     let statsPreview = "";
     if (state.statsLoaded) {
       statsPreview =
-        '<section class="section"><div class="section-head"><h2>Доход</h2><button class="section-link" data-tab="stats">Подробнее →</button></div>' +
+        '<section class="section"><div class="section-head"><h2>Чистый доход</h2><button class="section-link" data-tab="stats">Подробнее →</button></div>' +
         '<div class="earnings-grid">' +
-        '<div class="earning-card"><div class="earning-label">Сегодня</div><div class="earning-value">' + escapeHtml(money(inc.today)) + '</div><div class="earning-caption">по операциям</div></div>' +
+        '<div class="earning-card"><div class="earning-label">Сегодня</div><div class="earning-value">' + escapeHtml(money(inc.today)) + '</div><div class="earning-caption">после удержаний</div></div>' +
         '<div class="earning-card"><div class="earning-label">С начала недели</div><div class="earning-value">' + escapeHtml(money(inc.week)) + '</div><div class="earning-caption">с понедельника</div></div>' +
         '<div class="earning-card"><div class="earning-label">С начала месяца</div><div class="earning-value">' + escapeHtml(money(inc.month)) + '</div><div class="earning-caption">с 1-го числа</div></div>' +
-        '</div></section>' +
+        '</div><div class="info-note">Чистый доход по операциям парка: учитываются фактические списания налогов и комиссий. Выводы и переводы не включаются.</div></section>' +
         '<section class="section"><div class="section-head"><h2>Заказы сегодня</h2><button class="section-link" data-tab="stats">Вся статистика →</button></div>' +
         '<div class="metric-grid">' +
         metric("Выполнено заказов", number(((stats.periods || {}).day || {}).orders), "с начала дня") +
@@ -419,7 +419,7 @@
       '</section><div class="info-note">' + escapeHtml(kmNote) + '. Показатели рассчитаны за период: ' + escapeHtml(labels[state.period]) + '.</div>' +
       warnings +
       '<section class="section"><div class="section-head"><h2>Доход по операциям</h2></div>' +
-      '<div class="metric-grid">' + metric("Сегодня", money((d.income || {}).today), "доход без выводов и налогов") +
+      '<div class="metric-grid">' + metric("Сегодня", money((d.income || {}).today), "чистый доход после удержаний, без выводов") +
       metric("7 дней", money((d.income || {}).week), "с начала недели") +
       metric("С начала месяца", money((d.income || {}).month), "с 1-го числа") +
       metric("Предыдущая неделя", money((d.income || {}).prev_week), "для сравнения") + '</div></section>' +
