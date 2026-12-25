@@ -6390,6 +6390,12 @@ def _pick_courier_greeting(chat_id: int | str) -> str:
 
 
 async def show_courier_welcome(chat_id: int | str, driver: dict[str, Any]) -> None:
+    if MINI_APP_URL:
+        await tg_send_text(
+            chat_id,
+            "✅ Меню курьера обновлено. Все разделы теперь доступны в личном кабинете.",
+            reply_markup={"remove_keyboard": True},
+        )
     await _ensure_park_added_at(chat_id, driver)
     first_name = _short_first_name(driver.get("full_name") or "друг")
     show_bonus = await should_show_bonus_button(chat_id, driver)
@@ -6401,13 +6407,8 @@ async def show_courier_welcome(chat_id: int | str, driver: dict[str, Any]) -> No
     )
     greeting = greeting + "\n\n" + cabinet_hint
 
-    # После подтверждения профиля убираем стартовую клавиатуру с кнопками подключения.
+    # После подтверждения профиля стартовая клавиатура уже удалена.
     if MINI_APP_URL:
-        await tg_send_text(
-            chat_id,
-            "✅ Профиль найден и синхронизирован с парком. Стартовые кнопки больше не нужны — всё необходимое теперь в личном кабинете.",
-            reply_markup={"remove_keyboard": True},
-        )
         cabinet_row: list[dict[str, Any]] = [
             {"text": "📱 Открыть личный кабинет", "web_app": {"url": MINI_APP_URL}}
         ]
@@ -9839,6 +9840,7 @@ async def handle_miniapp_bootstrap(request: web.Request) -> web.Response:
             request, refresh_profile=False
         )
         del telegram_user, user_record, park, session
+        await _ensure_park_added_at(chat_id, driver)
 
         latest_user_record = get_user_record(chat_id)
         profile_name = str(driver.get("full_name") or "Курьер").strip()
