@@ -386,7 +386,9 @@ class RepositoryContracts(unittest.TestCase):
         self.assertIn('reply_markup={"remove_keyboard": True}', welcome)
         self.assertIn('reply_markup=kb_courier_cabinet_inline(chat_id)', welcome)
         wazzup_welcome = welcome.split("if MINI_APP_URL and WAZZUP_ENABLED:", 1)[1].split("if MINI_APP_URL:", 1)[0]
-        self.assertIn("await tg_send_text(chat_id, greeting)", wazzup_welcome)
+        self.assertIn('reply_markup={"remove_keyboard": True}', wazzup_welcome)
+        self.assertIn("telegram_only=True", wazzup_welcome)
+        self.assertIn("kb_courier_cabinet_inline(telegram_chat_id)", wazzup_welcome)
         self.assertNotIn('"url": MINI_APP_URL', wazzup_welcome)
         self.assertNotIn('"web_app": {"url": MINI_APP_URL}', wazzup_welcome)
         self.assertIn('через кнопку «Кабинет» в меню Telegram', welcome)
