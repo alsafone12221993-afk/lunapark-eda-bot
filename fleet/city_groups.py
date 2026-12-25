@@ -42,6 +42,7 @@ def normalize_demand_city_key(city_raw: str | None) -> str:
     if (
         re.search(r"\bмосковск\w*\s+обл\w*\b", text)
         or re.search(r"\bмоск\s+обл\w*\b", text)
+        or re.search(r"\bмск\s+обл\w*\b", text)
         or "подмосков" in text
         or re.search(r"\bмосква\b.*\bобласть\b", text)
         or raw.strip().upper() in {"МО", "МОСКОВСКАЯ ОБЛАСТЬ", "МОСКОВСКАЯ ОБЛ."}
