@@ -6437,6 +6437,7 @@ def _support_inline_kb() -> dict[str, Any]:
 
 
 _INCOME_SKIP_ALWAYS = ("вывод", "перевод", "пополн")
+_INCOME_DEDUCTION_WORDS = ("налог", "ндфл", "самозанят", "псмз", "комисс", "commission", "platform_fees", "partner_fees")
 _WEEKDAYS_RU = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
 _CURRENCY_QUANTUM = Decimal("0.01")
 
@@ -6458,8 +6459,10 @@ def _round_money_decimal(value: Decimal) -> Decimal:
 
 def _income_skip(cat_name: str, desc: str, amount: Decimal) -> bool:
     low = f"{cat_name} {desc}".lower()
-    # Tax and commission debits stay in the signed ledger and reduce net income.
-    if any(w in low for w in _INCOME_SKIP_ALWAYS):
+    # Tax and fee entries must never be filtered, even when the description says "transfer".
+    if any(word in low for word in _INCOME_DEDUCTION_WORDS):
+        return False
+    if any(word in low for word in _INCOME_SKIP_ALWAYS):
         return True
     if "выплат" in low and amount < 0:
         return True
@@ -6802,7 +6805,13 @@ async def _get_driver_income_refresh(
     used = 0
 
     for tx in txs:
-        cat_name = str(tx.get("category_name") or tx.get("category_id") or "").strip()
+        cat_name = " ".join(
+            value for value in (
+                str(tx.get("category_name") or "").strip(),
+                str(tx.get("category_id") or "").strip(),
+                str(tx.get("category_group_id") or "").strip(),
+            ) if value
+        )
         desc = str(tx.get("description") or tx.get("comment") or tx.get("reason") or "").strip()
         amount = _decimal_transaction_amount(tx)
         if amount == 0:
