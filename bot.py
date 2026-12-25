@@ -11280,11 +11280,11 @@ async def _build_slot_completion_text(
         orders_line = "📦 Заказов: данные временно недоступны"
     if transactions_available:
         income_line = f"💰 Доход за слот: {_fmt_rub_exact(income_total)}"
-        if measured_seconds > 0:
-            hourly_income = income_total / Decimal(str(measured_seconds / 3600))
+        if supply_seconds > 0:
+            hourly_income = income_total / Decimal(str(supply_seconds / 3600))
             hourly_line = f"📈 Доход за час: {_fmt_rub_exact(hourly_income)}"
         else:
-            hourly_line = "📈 Доход за час: —"
+            hourly_line = "📈 Доход за час: нет точного времени на линии"
     else:
         income_line = "💰 Доход за слот: данные временно недоступны"
         hourly_line = "📈 Доход за час: —"
@@ -11351,8 +11351,9 @@ async def _process_courier_slot_status(job: dict[str, Any], driver: dict[str, An
         )
 
         if action != "confirmed_exit":
-            all_states[state_key] = updated_state
-            _save_slot_notification_states(all_states)
+            if updated_state != current_state:
+                all_states[state_key] = updated_state
+                _save_slot_notification_states(all_states)
         else:
             session_id = str(updated_state.get("session_id") or updated_state.get("started_at") or "")
             user_record = get_user_record(telegram_id)
@@ -11415,7 +11416,6 @@ async def _process_courier_slot_status(job: dict[str, Any], driver: dict[str, An
             state_key, {"park_id": park_id, "driver_id": driver_id}
         )
         cached_state["work_status"] = queue_status
-        _save_fleet_response_cache()
     return keep_polling
 
 
