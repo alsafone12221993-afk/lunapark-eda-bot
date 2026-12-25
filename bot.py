@@ -23,7 +23,8 @@ from fleet.reliability import FleetCircuitBreaker
 from fleet.http import FleetHttpClient
 from fleet.limits import fleet_request_group, fleet_semaphore_for_path
 from fleet.client import post_fleet_with_retry
-from fleet.retry import FleetRequestPacer, fleet_retry_sleep
+from fleet.retry import fleet_retry_sleep
+from fleet.retry import FleetRequestPacer
 from fleet.metrics import fleet_metrics_worker as run_fleet_metrics_worker
 from fleet.auth import yandex_headers
 from fleet.schema import FLEET_SCHEMA_DDL
