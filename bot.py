@@ -11093,8 +11093,334 @@ async def wazzup_register_webhook() -> None:
         logger.exception("Wazzup: ошибка при обновлении адреса вебхука")
 
 
+def slot_notification_keyboard(enabled: bool) -> dict[str, Any]:
+    label = "🔕 Отключить уведомления" if enabled else "🔔 Включить уведомления"
+    action = "off" if enabled else "on"
+    return {"inline_keyboard": [[{"text": label, "callback_data": f"slot_notify:{action}"}]]}
+
+
+async def set_slot_notifications_enabled(chat_id: int | str, enabled: bool) -> bool:
+    key = str(chat_id)
+    async with _FILE_LOCKS["users_db"]:
+        users = _read_json(USERS_FILE, {})
+        if not isinstance(users, dict):
+            users = {}
+        record = users.get(key)
+        if not isinstance(record, dict):
+            return False
+        if not (record.get("park_id") and record.get("driver_id") and record.get("phone")):
+            return False
+        record["slot_notifications_enabled"] = bool(enabled)
+        users[key] = record
+        _write_json(USERS_FILE, users)
+    return True
+
+
+async def show_slot_notification_settings(chat_id: int | str) -> None:
+    record = get_user_record(chat_id)
+    if not (record.get("park_id") and record.get("driver_id") and record.get("phone")):
+        await tg_send_text(chat_id, "Чтобы настроить уведомления, сначала привяжи профиль курьера через «✅ Уже курьер».")
+        return
+    enabled = slot_notifications_enabled(record)
+    status = "включены" if enabled else "отключены"
+    await tg_send_text(
+        chat_id,
+        f"🔔 Уведомления об окончании слота {status}.\n\n"
+        "Сообщение приходит после подтверждения, что ты действительно ушёл с линии: система ждёт 20 минут и перепроверяет статус. "
+        "Если за это время ты вернёшься на линию, уведомление не отправляется.",
+        reply_markup=slot_notification_keyboard(enabled),
+    )
+
+
+def _save_slot_notification_states(states: dict[str, Any]) -> None:
+    _write_json(SLOT_NOTIFICATION_STATE_FILE, states)
+
+
+async def _build_slot_completion_text(
+    park: dict[str, str],
+    driver_id: str,
+    driver: dict[str, Any],
+    state: dict[str, Any],
+) -> str:
+    started_at = parse_slot_datetime(state.get("started_at"))
+    ended_at = parse_slot_datetime(state.get("pending_exit_at"))
+    now = datetime.now(timezone.utc)
+    if started_at is None:
+        started_at = now
+    if ended_at is None or ended_at < started_at:
+        ended_at = now
+
+    warnings: list[str] = []
+    supply_seconds = 0
+    orders: list[dict[str, Any]] = []
+    orders_available = False
+    transactions: list[dict[str, Any]] = []
+    transactions_available = False
+    category_groups: dict[str, str] = {}
+
+    async with aiohttp.ClientSession() as session:
+        try:
+            supply = await asyncio.wait_for(
+                _fetch_driver_supply_hours(session, park, driver_id, started_at, ended_at),
+                timeout=25,
+            )
+            supply_seconds = max(0, int(supply.get("supply_duration_seconds") or 0))
+        except Exception as exc:
+            warnings.append("время на линии")
+            logger.warning(
+                "Slot report: supply-hours unavailable park=%s driver=%s error=%s",
+                park.get("park_id"), driver_id, type(exc).__name__,
+            )
+        try:
+            orders = await asyncio.wait_for(
+                _fetch_driver_orders_window(session, park, driver_id, started_at, ended_at),
+                timeout=50,
+            )
+            orders_available = True
+        except Exception as exc:
+            warnings.append("заказы")
+            logger.warning(
+                "Slot report: orders unavailable park=%s driver=%s error=%s",
+                park.get("park_id"), driver_id, type(exc).__name__,
+            )
+        try:
+            transactions = await asyncio.wait_for(
+                _fetch_driver_transactions(session, park, driver_id, started_at, ended_at),
+                timeout=50,
+            )
+            transactions_available = True
+            try:
+                category_groups = await asyncio.wait_for(
+                    _get_transaction_category_groups(session, park), timeout=20
+                )
+            except Exception:
+                category_groups = {}
+        except Exception as exc:
+            warnings.append("доход")
+            logger.warning(
+                "Slot report: transactions unavailable park=%s driver=%s error=%s",
+                park.get("park_id"), driver_id, type(exc).__name__,
+            )
+
+    income_total = Decimal("0")
+    if transactions_available:
+        for tx in transactions:
+            amount = _decimal_transaction_amount(tx)
+            if amount == 0:
+                continue
+            category_id = str(tx.get("category_id") or "").strip()
+            category_group = str(
+                tx.get("category_group_id") or category_groups.get(category_id) or ""
+            ).strip().lower()
+            category_name = " ".join(
+                value for value in (
+                    str(tx.get("category_name") or "").strip(),
+                    category_id,
+                    category_group,
+                ) if value
+            )
+            description = str(
+                tx.get("description") or tx.get("comment") or tx.get("reason") or ""
+            ).strip()
+            tx_at = _parse_tx_dt(tx)
+            if tx_at is None or tx_at < started_at or tx_at > ended_at:
+                continue
+            if _income_skip(category_name, description, amount):
+                continue
+            income_total += amount
+        income_total = _round_money_decimal(income_total)
+
+    order_by_id: dict[str, dict[str, Any]] = {}
+    if orders_available:
+        for order in orders:
+            if not isinstance(order, dict) or not _is_completed_order_status(str(order.get("status") or "")):
+                continue
+            order_end = _fleet_parse_iso(order.get("ended_at"))
+            if order_end is not None and (order_end < started_at or order_end > ended_at):
+                continue
+            order_id = str(order.get("id") or "").strip()
+            if order_id:
+                order_by_id[order_id] = order
+        orders = list(order_by_id.values())
+
+    known_distances = _load_order_distances()
+    distance_total = 0.0
+    estimated_distance_orders = 0
+    missing_distance_orders = 0
+    for order in orders if orders_available else []:
+        order_id = str(order.get("id") or "").strip()
+        distance = _extract_order_distance_km(order)
+        if distance <= 0 and order_id:
+            cached_distance = known_distances.get(f"{park.get('park_id')}:{order_id}")
+            if isinstance(cached_distance, dict):
+                distance = _safe_float(cached_distance.get("km"))
+        if distance <= 0:
+            distance = _estimate_order_distance_km(order)
+            if distance > 0:
+                estimated_distance_orders += 1
+        if distance > 0:
+            distance_total += distance
+        else:
+            missing_distance_orders += 1
+
+    measured_seconds = supply_seconds if supply_seconds > 0 else int(
+        max(0, (ended_at - started_at).total_seconds())
+    )
+    if supply_seconds > 0:
+        duration_line = f"⏱ На линии: {format_slot_duration(supply_seconds)}"
+    else:
+        duration_line = (
+            f"⏱ Длительность слота: {format_slot_duration(measured_seconds)} "
+            "(по времени между наблюдениями бота)"
+        )
+
+    if orders_available:
+        orders_line = f"📦 Заказов: {len(orders)}"
+    else:
+        orders_line = "📦 Заказов: данные временно недоступны"
+    if transactions_available:
+        income_line = f"💰 Доход за слот: {_fmt_rub_exact(income_total)}"
+        if measured_seconds > 0:
+            hourly_income = income_total / Decimal(str(measured_seconds / 3600))
+            hourly_line = f"📈 Доход за час: {_fmt_rub_exact(hourly_income)}"
+        else:
+            hourly_line = "📈 Доход за час: —"
+    else:
+        income_line = "💰 Доход за слот: данные временно недоступны"
+        hourly_line = "📈 Доход за час: —"
+
+    icon, verb = _courier_distance_label(driver)
+    if orders_available and distance_total > 0:
+        distance_label = "≈ " if estimated_distance_orders else ""
+        km_text = f"{distance_total:.1f}".replace(".", ",")
+        distance_line = f"{icon} {verb} по заказам: {distance_label}{km_text} км"
+    elif orders_available:
+        distance_line = f"{icon} Расстояние по заказам: нет данных"
+    else:
+        distance_line = "🛣 Расстояние по заказам: данные временно недоступны"
+
+    start_local = started_at.astimezone(MSK_TZ)
+    end_local = ended_at.astimezone(MSK_TZ)
+    time_range = (
+        f"{start_local.strftime('%d.%m %H:%M')}–{end_local.strftime('%H:%M')} МСК"
+        if start_local.date() == end_local.date()
+        else f"{start_local.strftime('%d.%m %H:%M')}–{end_local.strftime('%d.%m %H:%M')} МСК"
+    )
+    lines = [
+        "🏁 Слот завершён!",
+        "",
+        f"🗓 {time_range}",
+        duration_line,
+        orders_line,
+        income_line,
+        hourly_line,
+        distance_line,
+        "",
+        "ℹ️ Расстояние рассчитано по маршрутам выполненных заказов, а не по всему пути за смену.",
+    ]
+    if estimated_distance_orders:
+        lines.append("≈ Часть расстояния оценена по точкам маршрута.")
+    if missing_distance_orders and orders_available:
+        lines.append(f"⚠️ По {missing_distance_orders} заказам расстояние пока не удалось определить.")
+    if warnings:
+        lines.append("⚠️ Часть данных Яндекса временно недоступна: " + ", ".join(warnings) + ".")
+    return "\n".join(lines)
+
+
+async def _process_courier_slot_status(job: dict[str, Any], driver: dict[str, Any]) -> bool:
+    """Track a slot transition; return True while the 20-minute exit check is pending."""
+    park_id = str(job.get("park_id") or "")
+    driver_id = str(job.get("driver_id") or "")
+    telegram_id = str(job.get("telegram_id") or "")
+    if not (park_id and driver_id and telegram_id):
+        return False
+    state_key = f"{park_id}:{driver_id}"
+    current_status = str(driver.get("work_status") or "")
+    now = datetime.now(timezone.utc)
+
+    async with _SLOT_NOTIFICATION_LOCKS[state_key]:
+        all_states = _read_json(SLOT_NOTIFICATION_STATE_FILE, {})
+        if not isinstance(all_states, dict):
+            all_states = {}
+        current_state = all_states.get(state_key)
+        if not isinstance(current_state, dict):
+            current_state = {}
+
+        updated_state, action, keep_polling = observe_slot_status(
+            current_state, current_status, now, SLOT_EXIT_CONFIRMATION_SECONDS
+        )
+
+        if action != "confirmed_exit":
+            all_states[state_key] = updated_state
+            _save_slot_notification_states(all_states)
+        else:
+            session_id = str(updated_state.get("session_id") or updated_state.get("started_at") or "")
+            user_record = get_user_record(telegram_id)
+            enabled = slot_notifications_enabled(user_record)
+            already_attempted = bool(
+                session_id
+                and (
+                    updated_state.get("notification_attempted_session_id") == session_id
+                    or updated_state.get("last_notification_session_id") == session_id
+                )
+            )
+            if enabled and session_id and not already_attempted:
+                report_text = await _build_slot_completion_text(
+                    get_park_by_id(park_id), driver_id, driver, updated_state
+                )
+                updated_state["notification_attempted_session_id"] = session_id
+                updated_state["notification_attempted_at"] = now.isoformat(timespec="seconds")
+                updated_state = complete_slot_state(updated_state, now, "sending")
+                updated_state["last_notification_session_id"] = session_id
+                all_states[state_key] = updated_state
+                _save_slot_notification_states(all_states)
+
+                message_id = await tg_send_text(
+                    telegram_id,
+                    report_text,
+                    reply_markup=slot_notification_keyboard(True),
+                    telegram_only=True,
+                )
+                result = "sent" if message_id else "failed"
+                updated_state["last_notification_result"] = result
+                all_states[state_key] = updated_state
+                _save_slot_notification_states(all_states)
+                if result == "sent":
+                    logger.info(
+                        "Slot notification delivered: park=%s driver=%s telegram_id=%s session=%s",
+                        park_id, driver_id, telegram_id, session_id,
+                    )
+                else:
+                    logger.warning(
+                        "Slot notification send failed and will not be retried to prevent duplicates: "
+                        "park=%s driver=%s telegram_id=%s session=%s",
+                        park_id, driver_id, telegram_id, session_id,
+                    )
+            else:
+                result = "disabled" if not enabled else "already_attempted"
+                updated_state = complete_slot_state(updated_state, now, result)
+                all_states[state_key] = updated_state
+                _save_slot_notification_states(all_states)
+            keep_polling = False
+
+    queue_status = "working" if keep_polling else current_status
+    if _POSTGRES_POOL is not None:
+        await _POSTGRES_POOL.execute(
+            """UPDATE fleet_courier_sync_state SET work_status=$3, updated_at=NOW()
+               WHERE park_id=$1 AND driver_id=$2""",
+            park_id, driver_id, queue_status,
+        )
+    else:
+        cached_state = FLEET_SYNC_STATE_CACHE.setdefault(
+            state_key, {"park_id": park_id, "driver_id": driver_id}
+        )
+        cached_state["work_status"] = queue_status
+        _save_fleet_response_cache()
+    return keep_polling
+
+
 async def _sync_one_registered_courier(job: dict[str, Any]) -> dict[str, Any]:
-    return await sync_one_registered_courier(
+    result = await sync_one_registered_courier(
         job,
         normalize_phone=normalize_phone,
         get_park_by_id=get_park_by_id,
@@ -11116,6 +11442,13 @@ async def _sync_one_registered_courier(job: dict[str, Any]) -> dict[str, Any]:
         month_orders_cache=DRIVER_MONTH_ORDERS_CACHE,
         logger=logger,
     )
+    cache_key = f"{job.get('park_id')}:{job.get('driver_id')}"
+    cached_profile = MINIAPP_DRIVER_PROFILE_CACHE.get(cache_key) or {}
+    driver = cached_profile.get("data") if isinstance(cached_profile, dict) else None
+    if isinstance(driver, dict):
+        await _process_courier_slot_status(job, driver)
+    return result
+
 
 async def fleet_courier_sync_worker(worker_number: int) -> None:
     await run_fleet_courier_sync_worker(
