@@ -6674,10 +6674,19 @@ async def notify_admins_about_hourly_income_spikes(
     snapshot: dict[str, Any],
 ) -> int:
     """Send at most one alert per city/hour, and only to configured Telegram admins."""
-    now_local = datetime.now(MSK_TZ)
-    current_hour = now_local.replace(minute=0, second=0, microsecond=0)
-    target_hour = current_hour - timedelta(hours=1)
-    target_key = target_hour.isoformat(timespec="seconds")
+    target_key = str(snapshot.get("rate_hour_key") or "").strip()
+    if not target_key:
+        logger.warning("Hourly income alert skipped: snapshot has no completed-hour key")
+        return 0
+    try:
+        target_hour = datetime.fromisoformat(target_key)
+        if target_hour.tzinfo is None:
+            target_hour = target_hour.replace(tzinfo=MSK_TZ)
+        target_hour = target_hour.astimezone(MSK_TZ)
+    except (TypeError, ValueError):
+        logger.warning("Hourly income alert skipped: invalid rate_hour_key=%s", target_key)
+        return 0
+    current_hour = target_hour + timedelta(hours=1)
     admin_ids = load_admin_config().get("admins") or []
     if not admin_ids:
         return 0
