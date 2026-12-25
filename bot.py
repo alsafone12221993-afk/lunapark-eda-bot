@@ -2742,10 +2742,12 @@ async def tg_send_text(
     text: str,
     reply_markup: dict[str, Any] | None = None,
     parse_mode: str | None = None,
+    *,
+    telegram_only: bool = False,
 ) -> int | None:
     # In Wazzup mode incoming chat_id comes from the Wazzup webhook and replies
     # must use the same Wazzup channel. It is not guaranteed to be a Telegram Bot API chat_id.
-    if WAZZUP_ENABLED:
+    if WAZZUP_ENABLED and not telegram_only:
         result = await wazzup_send_message(chat_id, text, reply_markup=reply_markup)
         if not result.get("ok"):
             logger.error(
@@ -6143,7 +6145,7 @@ DEMAND_HOURLY_MONITOR_START_DELAY_SEC = 45
 
 def _demand_order_timestamp(order: dict[str, Any]) -> datetime | None:
     """Returns the completion timestamp used to allocate delivered income to an hour."""
-    for key in ("ended_at", "completed_at", "finished_at", "created_at"):
+    for key in ("ended_at", "completed_at", "finished_at"):
         raw = order.get(key)
         if not raw:
             continue
@@ -6278,6 +6280,7 @@ async def collect_city_hourly_income_snapshot(
         for park in PARKS_CONFIG:
             park_id = str(park.get("park_id") or "")
             city_by_driver: dict[str, str] = {}
+            drivers: list[dict[str, Any]] = []
             park_profiles_ok = True
             try:
                 drivers = await get_cached_drivers(session, park, force_refresh=False)
@@ -6301,6 +6304,7 @@ async def collect_city_hourly_income_snapshot(
                     "City hourly income: courier profile cache unavailable park=%s error=%s",
                     park.get("name"), type(drivers_exc).__name__,
                 )
+            city_profile_cache_ok[park_id] = bool(park_profiles_ok and drivers)
 
             try:
                 orders = await _fetch_park_orders_window(
@@ -6445,6 +6449,7 @@ async def collect_city_hourly_income_snapshot(
     # in the city during the most recently completed clock-hour.
     rate_hour_from_utc = rate_hour_local.astimezone(timezone.utc)
     rate_hour_to_utc = rate_hour_end.astimezone(timezone.utc)
+    supply_session = await _get_fleet_http_session()
     supply_semaphore = asyncio.Semaphore(4)
     for city, city_item in cities.items():
         bucket = city_item["hours"].get(rate_hour_key)
@@ -6468,7 +6473,7 @@ async def collect_city_hourly_income_snapshot(
             async def fetch_one_supply(profile_item: dict[str, Any]) -> int:
                 async with supply_semaphore:
                     result = await _fetch_driver_supply_hours(
-                        session,
+                        supply_session,
                         profile_item["park"],
                         str(profile_item["driver_id"]),
                         rate_hour_from_utc,
@@ -6477,8 +6482,6 @@ async def collect_city_hourly_income_snapshot(
                     seconds = max(0, int(result.get("supply_duration_seconds") or 0))
                     return seconds
 
-            # Re-opened below through the shared Fleet session because the initial client
-            # context above has closed; the common client keeps one pooled connection set.
             supply_tasks = []
             for profile_item in profiles:
                 supply_tasks.append(fetch_one_supply(profile_item))
@@ -6672,10 +6675,27 @@ async def notify_admins_about_hourly_income_spikes(
             f"Время на линии: {float(bucket.get('supply_hours') or 0):.2f} ч.\n"
             f"Порог: больше {DEMAND_RATE_RUB_PER_HOUR} ₽/час"
         )
+        all_admins_delivered = True
         for admin_id in admin_ids:
-            await tg_send_text(str(admin_id), message)
-        sent[alert_key] = time.time()
-        delivered_alerts += 1
+            delivered = False
+            for attempt in range(3):
+                message_id = await tg_send_text(
+                    str(admin_id), message, telegram_only=True
+                )
+                if message_id is not None:
+                    delivered = True
+                    break
+                if attempt < 2:
+                    await asyncio.sleep(1.0 + attempt * 2.0)
+            if not delivered:
+                all_admins_delivered = False
+                logger.error(
+                    "Hourly income alert delivery failed city=%s admin_id=%s",
+                    city, admin_id,
+                )
+        if all_admins_delivered:
+            sent[alert_key] = time.time()
+            delivered_alerts += 1
 
     cutoff = time.time() - 14 * 24 * 60 * 60
     state["sent"] = {
