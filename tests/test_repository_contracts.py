@@ -95,6 +95,16 @@ class RepositoryContracts(unittest.TestCase):
         self.assertIn('async def show_courier_welcome', self.bot)
         self.assertNotIn("Выбери раздел личного кабинета:", self.bot)
 
+    def test_notification_preferences_are_managed_only_inside_miniapp(self):
+        self.assertIn('app.router.add_post("/api/miniapp/settings", handle_miniapp_settings)', self.bot)
+        self.assertIn('action != "slot_notifications"', self.bot)
+        self.assertIn('set_slot_notifications_enabled(chat_id, enabled)', self.bot)
+        self.assertNotIn("def slot_notification_keyboard(", self.bot)
+        self.assertNotIn("async def show_slot_notification_settings(", self.bot)
+        self.assertNotIn("reply_markup=slot_notification_keyboard", self.bot)
+        self.assertIn('data-action="toggle-notifications"', self.app_js)
+        self.assertIn('data-action="toggle-notifications"', self.app_js)
+
     def test_admin_permissions_use_only_authenticated_telegram_user_id(self):
         admin_check = self.bot.split("def is_admin_user(", 1)[1].split("def get_admin_period_days(", 1)[0]
         super_check = self.bot.split("def is_superadmin_user(", 1)[1].split("def is_admin_user(", 1)[0]
