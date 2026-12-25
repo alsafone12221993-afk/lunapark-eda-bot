@@ -10752,7 +10752,7 @@ async def on_startup(app: web.Application) -> None:
 async def on_cleanup(app: web.Application) -> None:
     worker_keys = [f"fleet_sync_worker_{i + 1}" for i in range(FLEET_SYNC_WORKERS)]
     cleanup_keys = (
-        "polling_task", "delayed_worker", "ephemeral_worker", "demand_worker",
+        "polling_task", "delayed_worker", "ephemeral_worker",
         "fleet_metrics_worker", "wazzup_webhook_task", "postgres_cache_worker",
         "postgres_connection_worker", "google_sheets_worker", "sheets_history_worker", *worker_keys,
     )
