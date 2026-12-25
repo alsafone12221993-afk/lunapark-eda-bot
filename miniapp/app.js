@@ -141,7 +141,7 @@
     }
   }
 
-  async function loadDashboard() {
+  async function loadDashboard(forceStats) {
     state.loading = true;
     state.error = null;
     state.statsLoaded = false;
@@ -163,8 +163,8 @@
       render();
       // Подтягиваем статистику и доход сразу после открытия ЛК;
       // баланс показываем до завершения более тяжёлых запросов.
-      if (state.view === "stats") await loadStats(false);
-      else void loadStats(false);
+      if (state.view === "stats") await loadStats(Boolean(forceStats));
+      else void loadStats(Boolean(forceStats));
     } else {
       renderError(state.error);
     }
@@ -177,7 +177,7 @@
     state.statsError = null;
     render();
     try {
-      const result = await requestApi("/api/miniapp/stats");
+      const result = await requestApi("/api/miniapp/stats", { force_refresh: Boolean(force) });
       state.data.income = result.income || {};
       state.data.stats = result.stats || {};
       state.data.bonus = result.bonus || {};
@@ -245,14 +245,17 @@
   }
 
   function navigateBack() {
-    if (state.view === "adjustments") {
+    const returnedFromAdjustments = state.view === "adjustments";
+    if (returnedFromAdjustments) {
       state.view = "home";
+      state.statsLoaded = false;
     } else if (state.view === "guide") {
       state.view = "help";
     } else {
       state.view = "home";
     }
     render();
+    if (returnedFromAdjustments) void loadStats(false);
   }
 
   function syncTelegramBackButton() {
@@ -287,7 +290,7 @@
       ? '<div class="info-note">Не все показатели удалось обновить из Яндекс Про. Часть значений может быть сохранена с прошлого обновления.</div>'
       : "";
     const refreshWarningHtml = state.autoRefreshError
-      ? '<div class="info-note">Автоматическое обновление временно не удалось. Повторим попытку через 5 минут.</div>'
+      ? '<div class="info-note">Автоматическое обновление временно не удалось. Повторим попытку через 2 минуты.</div>'
       : "";
 
     let bonusHtml = "";
@@ -311,6 +314,11 @@
         '<div class="earning-card"><div class="earning-label">С начала недели</div><div class="earning-value">' + escapeHtml(money(inc.week)) + '</div><div class="earning-caption">с понедельника</div></div>' +
         '<div class="earning-card"><div class="earning-label">С начала месяца</div><div class="earning-value">' + escapeHtml(money(inc.month)) + '</div><div class="earning-caption">с 1-го числа</div></div>' +
         '</div></section>' +
+        '<section class="section"><div class="section-head"><h2>Заказы сегодня</h2><button class="section-link" data-tab="stats">Вся статистика →</button></div>' +
+        '<div class="metric-grid">' +
+        metric("Выполнено заказов", number(((stats.periods || {}).day || {}).orders), "с начала дня") +
+        metric("Расстояние", number(((stats.periods || {}).day || {}).km, 1) + " км", Number(((stats.periods || {}).day || {}).km_missing || 0) > 0 ? "не по всем заказам" : "по данным маршрутов") +
+        metric("Сумма заказов", money(((stats.periods || {}).day || {}).earned), "стоимость выполненных заказов") + '</div></section>' +
         '<section class="section"><div class="section-head"><h2>Заказы за 7 дней</h2><button class="section-link" data-tab="stats">Вся статистика →</button></div>' +
         '<div class="metric-grid">' + metric("Выполнено заказов", number(week.orders), "за последние 7 дней") +
         metric("Расстояние", number(week.km, 1) + " км", !stats.ok ? "временно нет данных" : (week.km_missing > 0 ? "не по всем заказам" : "по данным маршрутов")) + '</div></section>' +
@@ -338,8 +346,8 @@
       '<button class="quick-card" data-tab="help"><span class="quick-icon">🤖</span><span class="quick-title">ИИ-помощник</span></button>' +
       '<button class="quick-card" data-tab="help"><span class="quick-icon">📚</span><span class="quick-title">Обучение</span></button>' +
       '<a class="quick-card" href="' + escapeHtml((d.links || {}).support || "#") + '" target="_blank" rel="noopener"><span class="quick-icon">💬</span><span class="quick-title">Поддержка</span></a>' +
-      '<a class="quick-card" href="' + escapeHtml((d.links || {}).thermobox || "#") + '" target="_blank" rel="noopener"><span class="quick-icon">🎒</span><span class="quick-title">Термокороб</span></a>' +
-      '</div></section><div class="footnote">Данные автоматически обновляются каждые 5 минут, пока кабинет открыт.</div>';
+      '<button class="quick-card" data-guide="box"><span class="quick-icon">🎒</span><span class="quick-title">Термокороб</span></button>' +
+      '</div></section><div class="footnote">Данные автоматически обновляются каждые 2 минуты, пока кабинет открыт.</div>';
   }
 
   function renderStats() {
@@ -376,8 +384,9 @@
         '<div class="progress-caption"><span>' + done + ' из ' + goal + ' заказов</span><span>' + width + '%</span></div></div></section>';
     }
     const periods = stats.periods || {};
+    const today = periods.day || {};
     const p = periods[state.period] || {};
-    const labels = { day: "Сегодня", week: "7 дней", month: "30 дней" };
+    const labels = { week: "7 дней", month: "30 дней" };
     const kmNote = !stats.ok ? "Статистика временно недоступна. Обнови данные чуть позже" :
       (Number(p.km_missing || 0) > 0 ? "Часть заказов пока без данных о расстоянии" :
       (Number(p.km_est || 0) > 0 ? "Часть расстояния рассчитана приблизительно" : "По данным маршрутов"));
@@ -386,8 +395,13 @@
       ? '<div class="info-note">Часть данных пока недоступна. Можно повторить загрузку позже.</div>' : "";
     return renderTopbar() + '<h1 class="view-title">Моя статистика</h1>' +
       bonusHtml +
+      '<section class="section"><div class="section-head"><h2>Сегодня</h2></div><section class="stats-list">' +
+      '<div class="stats-row"><div><div class="stats-row-label">Выполнено заказов</div></div><div class="stats-row-value">' + escapeHtml(number(today.orders)) + '</div></div>' +
+      '<div class="stats-row"><div><div class="stats-row-label">Сумма выполненных заказов</div></div><div class="stats-row-value">' + escapeHtml(money(today.earned)) + '</div></div>' +
+      '<div class="stats-row"><div><div class="stats-row-label">Пройдено / проехано</div></div><div class="stats-row-value">' + escapeHtml(number(today.km, 1)) + ' км</div></div>' +
+      '</section><div class="info-note">Данные за сегодня по времени Москвы.</div></section>' +
+      '<div class="section-head"><h2>Заказы за период</h2></div>' +
       '<div class="period-switch">' +
-      '<button data-period="day" class="' + (state.period === "day" ? "active" : "") + '">Сегодня</button>' +
       '<button data-period="week" class="' + (state.period === "week" ? "active" : "") + '">7 дней</button>' +
       '<button data-period="month" class="' + (state.period === "month" ? "active" : "") + '">30 дней</button>' +
       '</div><section class="stats-list">' +
@@ -461,6 +475,7 @@
     return renderTopbar() + '<button class="section-link" data-tab="help">← Назад к помощи</button>' +
       '<div class="guide-detail"><div class="guide-detail-icon">' + guide.icon + '</div><h1>' + escapeHtml(guide.title) + '</h1>' +
       '<div class="guide-body">' + escapeHtml(guide.body).replace(/\n/g, "<br><br>") + '</div>' +
+      (guide.id === "box" ? '<div class="link-stack"><a class="action-link" href="' + escapeHtml((state.data.links || {}).thermobox || "#") + '" target="_blank" rel="noopener">Выбрать точку выдачи <span>↗</span></a></div>' : '') +
       '<button class="primary-button" data-tab="help">Вернуться к инструкциям</button></div>' +
       '<section class="section"><a class="action-link" href="' + escapeHtml((state.data.links || {}).study || "#") +
       '" target="_blank" rel="noopener">Открыть группу обучения <span>↗</span></a></section>';
@@ -593,7 +608,7 @@
       const currentView = state.view;
       state.refreshing = true;
       state.view = state.view === "adjustments" ? "home" : state.view;
-      await loadDashboard();
+      await loadDashboard(true);
       return;
     }
     if (control.dataset.action === "load-stats") {
@@ -640,13 +655,13 @@
 
   function scheduleAutoRefresh() {
     window.setInterval(function () {
-      if (Date.now() - state.lastDataRefreshAt >= 5 * 60 * 1000) {
+      if (Date.now() - state.lastDataRefreshAt >= 2 * 60 * 1000) {
         void refreshOpenCabinet();
       }
     }, 30 * 1000);
     document.addEventListener("visibilitychange", function () {
       if (document.visibilityState === "visible" &&
-          Date.now() - state.lastDataRefreshAt >= 5 * 60 * 1000) {
+          Date.now() - state.lastDataRefreshAt >= 2 * 60 * 1000) {
         void refreshOpenCabinet();
       }
     });

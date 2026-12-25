@@ -23,7 +23,8 @@ from fleet.reliability import FleetCircuitBreaker
 from fleet.http import FleetHttpClient
 from fleet.limits import fleet_request_group, fleet_semaphore_for_path
 from fleet.client import post_fleet_with_retry
-from fleet.retry import FleetRequestPacer, fleet_retry_sleep
+from fleet.retry import fleet_retry_sleep
+from fleet.retry import FleetRequestPacer
 from fleet.metrics import fleet_metrics_worker as run_fleet_metrics_worker
 from fleet.auth import yandex_headers
 from fleet.schema import FLEET_SCHEMA_DDL
@@ -449,7 +450,7 @@ THERMOBOX_TEXT = (
 )
 SUPPORT_PHONE_DISPLAY = "+7 (999) 515-70-42"
 INCOME_CACHE: dict[str, dict[str, Any]] = {}
-INCOME_TTL_SEC = 300
+INCOME_TTL_SEC = 90
 ORDER_DISTANCES_FILE = _data_file("order_distances.json")
 # Сколько заказов без расстояния за одно обновление статистики догружаем через трек заказа.
 TRACK_FETCH_LIMIT = int(os.getenv("TRACK_FETCH_LIMIT", "20"))
@@ -464,13 +465,13 @@ PAGE_PAUSE_SEC = 0.5
 
 DRIVER_STATS_CACHE: dict[str, dict[str, Any]] = {}
 ADMIN_ORDERS_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
-DRIVER_STATS_TTL_SEC = 180
+DRIVER_STATS_TTL_SEC = 90
 
 # Помесячный архив заказов и итогов конкретного профиля курьера.
 DRIVER_MONTH_ORDERS_CACHE: dict[str, dict[str, Any]] = {}
 MONTHLY_COURIER_SUMMARIES: dict[str, dict[str, Any]] = {}
 _MONTHLY_ORDER_LOCKS: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
-MONTH_ORDER_CACHE_TTL_SEC = 300
+MONTH_ORDER_CACHE_TTL_SEC = 90
 MONTH_ORDER_FULL_SYNC_TTL_SEC = 86400
 
 # Background synchronization defaults: active/recent couriers every 5 minutes,
@@ -493,7 +494,7 @@ DRIVER_TRANSACTIONS_CACHE: dict[str, dict[str, Any]] = {}
 PARK_TRANSACTIONS_CACHE: dict[str, dict[str, Any]] = {}
 PARK_ORDERS_CACHE: dict[str, dict[str, Any]] = {}
 _PARK_ORDERS_LOCKS: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
-TRANSACTION_CACHE_TTL_SEC = 300
+TRANSACTION_CACHE_TTL_SEC = 90
 _PARK_TRANSACTION_LOCKS: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 _TRANSACTION_LOCKS: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
@@ -9805,7 +9806,8 @@ async def handle_miniapp_bootstrap(request: web.Request) -> web.Response:
 async def handle_miniapp_stats(request: web.Request) -> web.Response:
     logger.info("Mini App stats: запрос получен")
     try:
-        chat_id, _telegram_user, _user_record, driver, park, session, _request_payload = await _miniapp_context(request)
+        chat_id, _telegram_user, _user_record, driver, park, session, request_payload = await _miniapp_context(request)
+        force_refresh = bool(request_payload.get("force_refresh"))
         driver_id = str(driver["id"])
         await _hydrate_courier_cache_from_postgres(park, driver_id)
 
@@ -9842,7 +9844,7 @@ async def handle_miniapp_stats(request: web.Request) -> web.Response:
             )
 
         income_task = asyncio.create_task(
-            _get_driver_income(session, park, driver_id, force_refresh=False)
+            _get_driver_income(session, park, driver_id, force_refresh=force_refresh)
         )
         stats_task = asyncio.create_task(
             _get_driver_orders_stats(
@@ -9850,7 +9852,7 @@ async def handle_miniapp_stats(request: web.Request) -> web.Response:
                 park,
                 driver_id,
                 goal_start_dt=get_goal_start_dt(chat_id),
-                force_refresh=False,
+                force_refresh=force_refresh,
             )
         )
         done, pending = await asyncio.wait({income_task, stats_task}, timeout=55)
@@ -10068,12 +10070,18 @@ async def handle_miniapp_adjustments(request: web.Request) -> web.Response:
         _chat_id, _telegram_user, _user_record, driver, park, session, _request_payload = await _miniapp_context(request)
         await _hydrate_courier_cache_from_postgres(park, str(driver["id"]))
         try:
+            driver_id = str(driver["id"])
             items = await asyncio.wait_for(
                 _get_driver_adjustments_list(
-                    session, park, str(driver["id"]), force_refresh=False
+                    session, park, driver_id, force_refresh=True
                 ),
-                timeout=24,
+                timeout=30,
             )
+            # Корректировки читают свежий журнал транзакций. Сбрасываем производные
+            # кэши, чтобы следующий экран статистики пересчитал доход по этому журналу.
+            cache_key = f"{park['park_id']}:{driver_id}"
+            INCOME_CACHE.pop(cache_key, None)
+            DRIVER_STATS_CACHE.pop(cache_key, None)
         except asyncio.TimeoutError:
             logger.warning("Mini App adjustments: timeout driver=%s", driver.get("id"))
             raise MiniAppRequestError(

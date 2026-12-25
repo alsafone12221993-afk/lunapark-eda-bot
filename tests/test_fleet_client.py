@@ -60,6 +60,12 @@ class FleetClientTests(unittest.IsolatedAsyncioTestCase):
     async def _recover(self, session):
         self.recovered.append(session)
 
+    async def _rate_limit_wait(self):
+        return None
+
+    async def _rate_limit_feedback(self, wait_seconds):
+        return None
+
     async def _request(self, session, path="/v2/parks/orders/list", payload=None, attempts=3):
         return await post_fleet_with_retry(
             session,
@@ -80,6 +86,8 @@ class FleetClientTests(unittest.IsolatedAsyncioTestCase):
             headers_factory=lambda park: {"X-Park-ID": park["park_id"]},
             recover_http_session=self._recover,
             logger=logging.getLogger("fleet.client.tests"),
+            rate_limit_wait=self._rate_limit_wait,
+            rate_limit_feedback=self._rate_limit_feedback,
         )
 
     async def test_successful_request_updates_metrics_and_circuit(self):
