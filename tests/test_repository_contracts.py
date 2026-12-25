@@ -248,6 +248,13 @@ class RepositoryContracts(unittest.TestCase):
         self.assertIn("/v2/parks/orders/list", self.bot)
         self.assertIn("eats_courier_type", self.bot)
 
+    def test_postgres_sync_intervals_use_explicit_numeric_seconds(self):
+        sync_queue = (ROOT / "fleet" / "sync_queue.py").read_text(encoding="utf-8")
+        self.assertEqual(sync_queue.count("make_interval(secs =>"), 3)
+        self.assertEqual(sync_queue.count("::double precision"), 4)
+        self.assertNotIn("*INTERVAL '1 second'", sync_queue)
+        self.assertNotIn("* INTERVAL '1 second'", sync_queue)
+
     def test_background_sync_and_database_tables(self):
         self.assertIn("fleet_courier_sync_worker", self.bot)
         sync_module = (ROOT / "fleet" / "sync_courier.py").read_text(encoding="utf-8")
