@@ -1034,7 +1034,7 @@ def _save_sheets_history_state(state: dict[str, dict[str, Any]]) -> None:
 def _parse_park_added_at(profile: dict[str, Any]) -> str | None:
     """Извлекает дату создания профиля в парке из ответа Fleet API."""
     nested = profile.get("driver_profile") if isinstance(profile.get("driver_profile"), dict) else profile
-    raw = nested.get("created_date") or nested.get("created_at")
+    raw = nested.get("created_date") or nested.get("created_at") or profile.get("park_added_at")
     if not raw:
         return None
     try:
@@ -8400,6 +8400,7 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
             park_id=chosen["park_id"],
             driver_id=chosen["id"],
             city=chosen.get("city", ""),
+            park_added_at=chosen.get("park_added_at"),
         )
         await show_courier_welcome(chat_id, chosen)
         return
@@ -9882,6 +9883,7 @@ async def handle_miniapp_bootstrap(request: web.Request) -> web.Response:
                 "support": SUPPORT_CHAT_URL,
                 "courier_chat": LUNAPARK_CHAT_URL,
                 "thermobox": THERMOBOX_URL,
+                "referral": SUPPORT_CHAT_URL,
                 "connect": CONNECT_PROFILE_URL,
                 "study": LUNAPARK_STUDY_URL,
                 "support_phone_raw": re.sub(r"\D", "", SUPPORT_PHONE_DISPLAY),
