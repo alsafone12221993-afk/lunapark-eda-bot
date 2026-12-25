@@ -9414,8 +9414,12 @@ class MiniAppRequestError(Exception):
         self.message = message
 
 
-def _validate_miniapp_init_data(raw_init_data: str) -> dict[str, Any]:
-    """Validates Telegram Web App initData using the bot token and Telegram's HMAC scheme."""
+def _validate_miniapp_init_data(
+    raw_init_data: str,
+    max_age_sec: int | None = None,
+) -> dict[str, Any]:
+    """Validates Telegram Web App initData using Telegram's HMAC scheme."""
+    allowed_age = MINI_APP_MAX_INIT_AGE_SEC if max_age_sec is None else max(60, int(max_age_sec))
     if not TELEGRAM_BOT_TOKEN:
         raise MiniAppRequestError(503, "telegram_not_configured", "Бот временно недоступен.")
 
@@ -9459,7 +9463,7 @@ def _validate_miniapp_init_data(raw_init_data: str) -> dict[str, Any]:
         auth_date = 0
 
     now_ts = int(time.time())
-    if auth_date <= 0 or auth_date > now_ts + 60 or now_ts - auth_date > MINI_APP_MAX_INIT_AGE_SEC:
+    if auth_date <= 0 or auth_date > now_ts + 60 or now_ts - auth_date > allowed_age:
         raise MiniAppRequestError(401, "invalid_init_data", "Сессия Telegram устарела. Закрой приложение и открой его заново.")
 
     try:
@@ -9737,7 +9741,12 @@ async def _admin_miniapp_context(request: web.Request) -> tuple[str, dict[str, A
         raise MiniAppRequestError(400, "invalid_request", "Некорректный запрос приложения.")
     if not isinstance(payload, dict):
         raise MiniAppRequestError(400, "invalid_request", "Некорректный запрос приложения.")
-    telegram_user = _validate_miniapp_init_data(str(payload.get("init_data") or ""))
+    # Admin actions use a shorter replay window than the courier cabinet (default: 15 minutes).
+    admin_max_age = int(os.getenv("ADMIN_MINI_APP_MAX_INIT_AGE_SEC", "900"))
+    telegram_user = _validate_miniapp_init_data(
+        str(payload.get("init_data") or ""),
+        max_age_sec=admin_max_age,
+    )
     admin_id = str(int(telegram_user["id"]))
     if not is_admin_user(admin_id, admin_id):
         raise MiniAppRequestError(403, "admin_required", "Доступ разрешён только администраторам Лунапарка.")
