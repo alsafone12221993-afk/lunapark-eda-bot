@@ -379,8 +379,8 @@ class RepositoryContracts(unittest.TestCase):
         self.assertIn('return {"remove_keyboard": True}', cabinet)
         self.assertNotIn('"web_app": {"url": MINI_APP_URL}', cabinet)
         self.assertIn('"web_app": {"url": MINI_APP_URL}', inline_cabinet)
-        self.assertIn('"text": "🛠 Админ-панель"', inline_cabinet)
-        self.assertIn('"callback_data": "cabinet_back_start"', inline_cabinet)
+        self.assertNotIn('"text": "🛠 Админ-панель"', inline_cabinet)
+        self.assertNotIn('"callback_data": "cabinet_back_start"', inline_cabinet)
         self.assertIn('"type": "web_app", "text": "Кабинет"', self.bot)
         welcome = self.bot.split("async def show_courier_welcome(", 1)[1].split("def _support_inline_kb(", 1)[0]
         self.assertIn('reply_markup={"remove_keyboard": True}', welcome)
