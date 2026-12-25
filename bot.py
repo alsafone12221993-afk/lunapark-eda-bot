@@ -7205,6 +7205,8 @@ async def show_courier_welcome(chat_id: int | str, driver: dict[str, Any]) -> No
     show_bonus = await should_show_bonus_button(chat_id, driver)
     greeting = _pick_courier_greeting(chat_id).format(name=first_name)
     cabinet_hint = (
+        "Открой личный кабинет через кнопку «Кабинет» в меню Telegram."
+        if MINI_APP_URL and WAZZUP_ENABLED else
         "Открой личный кабинет кнопкой под этим сообщением или через кнопку «Кабинет» в меню Telegram."
         if MINI_APP_URL else
         "Для статистики нажми «📊 Моя статистика», для баланса — «💰 Доход в парке», для корректировок — «⚖️ Корректировки». Остальные разделы тоже есть в меню ниже."
@@ -7212,16 +7214,11 @@ async def show_courier_welcome(chat_id: int | str, driver: dict[str, Any]) -> No
     greeting = greeting + "\n\n" + cabinet_hint
 
     if MINI_APP_URL and WAZZUP_ENABLED:
-        # Keep Wazzup's existing URL-button transport unchanged.
-        await tg_send_text(
-            chat_id,
-            greeting,
-            reply_markup={
-                "inline_keyboard": [[
-                    {"text": "📱 Открыть личный кабинет", "url": MINI_APP_URL}
-                ]]
-            },
-        )
+        # Wazzup's buttonsObject supports URL/callback buttons, not Telegram's
+        # WebApp button. A normal URL does not carry signed Telegram initData,
+        # so never launch the authenticated Mini App from a Wazzup URL button.
+        # The native Telegram menu button is configured with type=web_app at startup.
+        await tg_send_text(chat_id, greeting)
         return
 
     if MINI_APP_URL:
