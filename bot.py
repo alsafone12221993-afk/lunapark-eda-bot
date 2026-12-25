@@ -449,7 +449,7 @@ THERMOBOX_TEXT = (
 )
 SUPPORT_PHONE_DISPLAY = "+7 (999) 515-70-42"
 INCOME_CACHE: dict[str, dict[str, Any]] = {}
-INCOME_TTL_SEC = 300
+INCOME_TTL_SEC = 90
 ORDER_DISTANCES_FILE = _data_file("order_distances.json")
 # Сколько заказов без расстояния за одно обновление статистики догружаем через трек заказа.
 TRACK_FETCH_LIMIT = int(os.getenv("TRACK_FETCH_LIMIT", "20"))
@@ -464,13 +464,13 @@ PAGE_PAUSE_SEC = 0.5
 
 DRIVER_STATS_CACHE: dict[str, dict[str, Any]] = {}
 ADMIN_ORDERS_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
-DRIVER_STATS_TTL_SEC = 180
+DRIVER_STATS_TTL_SEC = 90
 
 # Помесячный архив заказов и итогов конкретного профиля курьера.
 DRIVER_MONTH_ORDERS_CACHE: dict[str, dict[str, Any]] = {}
 MONTHLY_COURIER_SUMMARIES: dict[str, dict[str, Any]] = {}
 _MONTHLY_ORDER_LOCKS: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
-MONTH_ORDER_CACHE_TTL_SEC = 300
+MONTH_ORDER_CACHE_TTL_SEC = 90
 MONTH_ORDER_FULL_SYNC_TTL_SEC = 86400
 
 # Background synchronization defaults: active/recent couriers every 5 minutes,
@@ -493,7 +493,7 @@ DRIVER_TRANSACTIONS_CACHE: dict[str, dict[str, Any]] = {}
 PARK_TRANSACTIONS_CACHE: dict[str, dict[str, Any]] = {}
 PARK_ORDERS_CACHE: dict[str, dict[str, Any]] = {}
 _PARK_ORDERS_LOCKS: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
-TRANSACTION_CACHE_TTL_SEC = 300
+TRANSACTION_CACHE_TTL_SEC = 90
 _PARK_TRANSACTION_LOCKS: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 _TRANSACTION_LOCKS: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
