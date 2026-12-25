@@ -255,6 +255,25 @@ class RepositoryContracts(unittest.TestCase):
         self.assertNotIn("*INTERVAL '1 second'", sync_queue)
         self.assertNotIn("* INTERVAL '1 second'", sync_queue)
 
+    def test_bonus_window_uses_park_profile_creation_date(self):
+        self.assertIn('def _parse_park_added_at(', self.bot)
+        self.assertIn('"park_added_at": _parse_park_added_at(profile)', self.bot)
+        self.assertIn('rec.get("park_added_at")', self.bot)
+        self.assertIn('timedelta(days=GOAL_DAYS)', self.bot)
+        self.assertIn('if is_admin_user(chat_id, chat_id):', self.bot)
+        self.assertIn('bonus_button_is_available(chat_id, driver)', self.bot)
+
+    def test_referral_bonus_is_reachable_from_courier_cabinet(self):
+        self.assertIn('🎁 Реферальный бонус', self.bot)
+        self.assertIn('REFERRAL_BONUS_TEXT', self.bot)
+        self.assertIn('id: "referral"', self.app_js)
+        self.assertIn('data-guide="referral"', self.app_js)
+
+    def test_linked_courier_start_keyboard_is_removed(self):
+        self.assertIn('reply_markup={"remove_keyboard": True}', self.bot)
+        self.assertIn('record.get("driver_id")', self.bot)
+        self.assertIn('📱 Открыть личный кабинет', self.bot)
+
     def test_background_sync_and_database_tables(self):
         self.assertIn("fleet_courier_sync_worker", self.bot)
         sync_module = (ROOT / "fleet" / "sync_courier.py").read_text(encoding="utf-8")
