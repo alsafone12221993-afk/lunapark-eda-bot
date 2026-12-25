@@ -11376,13 +11376,22 @@ async def _process_courier_slot_status(job: dict[str, Any], driver: dict[str, An
                 all_states[state_key] = updated_state
                 _save_slot_notification_states(all_states)
 
-                message_id = await tg_send_text(
-                    telegram_id,
-                    report_text,
-                    reply_markup=slot_notification_keyboard(True),
-                    telegram_only=True,
-                )
-                result = "sent" if message_id else "failed"
+                if WAZZUP_ENABLED:
+                    send_result = await wazzup_send_message(
+                        telegram_id,
+                        report_text,
+                        reply_markup=slot_notification_keyboard(True),
+                    )
+                    delivered = bool(send_result.get("ok"))
+                else:
+                    message_id = await tg_send_text(
+                        telegram_id,
+                        report_text,
+                        reply_markup=slot_notification_keyboard(True),
+                        telegram_only=True,
+                    )
+                    delivered = bool(message_id)
+                result = "sent" if delivered else "failed"
                 updated_state["last_notification_result"] = result
                 all_states[state_key] = updated_state
                 _save_slot_notification_states(all_states)
