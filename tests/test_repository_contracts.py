@@ -105,6 +105,12 @@ class RepositoryContracts(unittest.TestCase):
         self.assertIn("hmac.compare_digest", self.bot)
         self.assertIn("X-Telegram-Bot-Api-Secret-Token", self.bot)
 
+    def test_admin_access_fails_closed_without_explicit_superadmin_id(self):
+        self.assertIn('SUPERADMIN_ID = os.getenv("SUPERADMIN_ID", "").strip()', self.bot)
+        self.assertIn('if not SUPERADMIN_ID or not SUPERADMIN_ID.isdigit():', self.bot)
+        self.assertIn('admin_set: set[str] = set()', self.bot)
+        self.assertNotIn('SUPERADMIN_ID = os.getenv("SUPERADMIN_ID", "673430213")', self.bot)
+
     def test_admin_can_return_to_start_from_cabinet_and_miniapp(self):
         self.assertIn("force_start: bool = False", self.bot)
         self.assertIn("force_start=True", self.bot)
