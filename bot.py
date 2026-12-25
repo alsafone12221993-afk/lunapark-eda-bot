@@ -12,7 +12,7 @@ import time
 import urllib.parse
 import uuid
 from collections import defaultdict
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -58,6 +58,12 @@ from fleet.cache_utils import (
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_WEBHOOK_URL = os.getenv("TELEGRAM_WEBHOOK_URL", "").strip()
 TELEGRAM_WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip()
+if TELEGRAM_BOT_TOKEN and not TELEGRAM_WEBHOOK_SECRET:
+    TELEGRAM_WEBHOOK_SECRET = "wh_" + hmac.new(
+        TELEGRAM_BOT_TOKEN.encode("utf-8"),
+        b"lunapark-telegram-webhook-v1",
+        hashlib.sha256,
+    ).hexdigest()
 # Wazzup is the ONLY Telegram transport when enabled. Do not run Telegram getUpdates in parallel.
 WAZZUP_API_KEY = os.getenv("WAZZUP_API_KEY", "").strip()
 WAZZUP_CHANNEL_ID = os.getenv("WAZZUP_CHANNEL_ID", "").strip()
@@ -95,12 +101,14 @@ AI_MAX_ANSWERS_PER_HOUR = int(os.getenv("AI_MAX_ANSWERS_PER_HOUR", "8"))
 
 EPHEMERAL_TTL_SEC = int(os.getenv("EPHEMERAL_TTL_SEC", "25"))
 
-SUPERADMIN_ID = os.getenv("SUPERADMIN_ID", "673430213").strip()
+SUPERADMIN_ID = os.getenv("SUPERADMIN_ID", "").strip()
 
-_raw_admins = os.getenv("OPERATOR_ADMIN_IDS", SUPERADMIN_ID).strip()
+_raw_admins = os.getenv("OPERATOR_ADMIN_IDS", "").strip()
 INITIAL_ADMIN_IDS: set[str] = {
-    x.strip() for x in _raw_admins.split(",") if x.strip()
-} | {SUPERADMIN_ID}
+    x.strip() for x in _raw_admins.split(",") if x.strip() and x.strip().isdigit()
+}
+if SUPERADMIN_ID and SUPERADMIN_ID.isdigit():
+    INITIAL_ADMIN_IDS.add(SUPERADMIN_ID)
 
 OPERATOR_CHAT_ID = os.getenv("OPERATOR_CHAT_ID", SUPERADMIN_ID).strip()
 
@@ -1392,6 +1400,11 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger("lunapark_bot")
+if not SUPERADMIN_ID or not SUPERADMIN_ID.isdigit():
+    logger.critical(
+        "SUPERADMIN_ID не задан или некорректен: админ-панель и все административные действия "
+        "заблокированы до указания собственного Telegram ID в BotHost."
+    )
 
 IOS_URL = "https://apps.apple.com/ru/app/%D1%8F%D0%BD%D0%B4%D0%B5%D0%BA%D1%81-%D0%BF%D1%80%D0%BE-%D0%B2%D0%BE%D0%B4%D0%B8%D1%82%D0%B5%D0%BB%D0%B8-%D0%B8-%D0%BA%D1%83%D1%80%D1%8C%D0%B5%D1%80%D1%8B/id1496904594"
 ANDROID_URL = "https://play.google.com/store/apps/details?id=ru.yandex.taximeter&hl=ru"
@@ -2261,7 +2274,14 @@ def load_admin_config() -> dict[str, Any]:
     admins = raw.get("admins")
     if not isinstance(admins, list):
         admins = sorted(INITIAL_ADMIN_IDS)
-    admin_set = {str(x).strip() for x in admins if str(x).strip()} | {SUPERADMIN_ID}
+    # No administrative access is granted until the owner sets SUPERADMIN_ID in BotHost.
+    if not SUPERADMIN_ID or not SUPERADMIN_ID.isdigit():
+        admin_set: set[str] = set()
+    else:
+        admin_set = {
+            str(x).strip() for x in admins
+            if str(x).strip().isdigit() and str(x).strip() != "673430213"
+        } | INITIAL_ADMIN_IDS | {SUPERADMIN_ID}
     period_days = raw.get("period_days", 7)
     try:
         period_days = max(1, min(365, int(period_days)))
@@ -2271,7 +2291,14 @@ def load_admin_config() -> dict[str, Any]:
 
 
 def save_admin_config(cfg: dict[str, Any]) -> None:
-    admin_set = {str(x).strip() for x in (cfg.get("admins") or []) if str(x).strip()} | {SUPERADMIN_ID}
+    admin_set = {
+        str(x).strip() for x in (cfg.get("admins") or [])
+        if str(x).strip().isdigit() and str(x).strip() != "673430213"
+    } | INITIAL_ADMIN_IDS
+    if SUPERADMIN_ID and SUPERADMIN_ID.isdigit():
+        admin_set.add(SUPERADMIN_ID)
+    else:
+        admin_set.clear()
     period_days = cfg.get("period_days", 7)
     try:
         period_days = max(1, min(365, int(period_days)))
@@ -2281,13 +2308,17 @@ def save_admin_config(cfg: dict[str, Any]) -> None:
 
 
 def is_superadmin_user(user_id: int | str, chat_id: int | str) -> bool:
-    return str(user_id) == SUPERADMIN_ID or str(chat_id) == SUPERADMIN_ID
+    # Only the authenticated Telegram sender may own superadmin privileges.
+    candidate = str(user_id).strip()
+    return bool(SUPERADMIN_ID and SUPERADMIN_ID.isdigit() and candidate == SUPERADMIN_ID)
 
 
 def is_admin_user(user_id: int | str, chat_id: int | str) -> bool:
-    cfg = load_admin_config()
-    admin_set = set(cfg["admins"])
-    return str(user_id) in admin_set or str(chat_id) in admin_set
+    # chat_id is intentionally ignored: group IDs and message context grant no rights.
+    candidate = str(user_id).strip()
+    if not SUPERADMIN_ID or not SUPERADMIN_ID.isdigit() or not candidate.isdigit():
+        return False
+    return candidate in set(load_admin_config()["admins"])
 
 
 def get_admin_period_days() -> int:
@@ -2302,8 +2333,13 @@ def set_admin_period_days(days: int) -> int:
 
 
 def add_admin_id(new_id: str) -> list[str]:
+    clean = str(new_id).strip()
+    if not SUPERADMIN_ID or not SUPERADMIN_ID.isdigit():
+        raise ValueError("Сначала задай SUPERADMIN_ID в настройках BotHost.")
+    if not clean.isdigit():
+        raise ValueError("Telegram ID должен состоять только из цифр.")
     cfg = load_admin_config()
-    s = set(cfg["admins"]) | {str(new_id).strip(), SUPERADMIN_ID}
+    s = set(cfg["admins"]) | {clean, SUPERADMIN_ID}
     cfg["admins"] = sorted(x for x in s if x)
     save_admin_config(cfg)
     return cfg["admins"]
@@ -2311,6 +2347,8 @@ def add_admin_id(new_id: str) -> list[str]:
 
 def remove_admin_id(target_id: str) -> tuple[bool, list[str]]:
     clean = str(target_id).strip()
+    if not SUPERADMIN_ID or not SUPERADMIN_ID.isdigit():
+        return False, load_admin_config()["admins"]
     if clean == SUPERADMIN_ID:
         return False, load_admin_config()["admins"]
     cfg = load_admin_config()
@@ -5475,6 +5513,7 @@ async def handle_telegram_callback(update: dict[str, Any]) -> None:
         await send_start_menu(
             chat_id,
             first_name=str(user.get("first_name") or "друг"),
+            force_start=True,
         )
         return
 
@@ -6312,10 +6351,10 @@ async def should_show_bonus_button(chat_id: int | str, driver: dict[str, Any] | 
     return bonus_button_is_available(chat_id, driver)
 
 
-async def send_start_menu(chat_id: int | str, first_name: str = "друг") -> None:
+async def send_start_menu(chat_id: int | str, first_name: str = "друг", force_start: bool = False) -> None:
     clear_user_state(chat_id)
     record = get_user_record(chat_id)
-    if record.get("phone") and record.get("park_id") and record.get("driver_id"):
+    if not force_start and record.get("phone") and record.get("park_id") and record.get("driver_id"):
         await show_courier_welcome(
             chat_id,
             {
@@ -6425,15 +6464,34 @@ def _support_inline_kb() -> dict[str, Any]:
     return {"inline_keyboard": [[{"text": "💬 Написать в поддержку", "url": SUPPORT_CHAT_URL}]]}
 
 
-_INCOME_SKIP_ALWAYS = ("вывод", "перевод", "налог", "ндфл", "самозанят", "псмз", "пополн")
+_INCOME_SKIP_ALWAYS = ("вывод", "перевод", "пополн")
+_INCOME_DEDUCTION_WORDS = ("налог", "ндфл", "самозанят", "псмз", "комисс", "commission", "platform_fees", "partner_fees")
 _WEEKDAYS_RU = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
+_CURRENCY_QUANTUM = Decimal("0.01")
 
 
-def _income_skip(cat_name: str, desc: str, amount: float) -> bool:
+def _decimal_transaction_amount(tx: dict[str, Any]) -> Decimal:
+    """Parse Fleet's fixed-point transaction amount without binary-float rounding."""
+    raw = tx.get("amount") if tx.get("amount") is not None else tx.get("value")
+    if raw is None or raw == "":
+        return Decimal("0")
+    try:
+        return Decimal(str(raw).strip().replace(",", "."))
+    except Exception:
+        return Decimal("0")
+
+
+def _round_money_decimal(value: Decimal) -> Decimal:
+    return value.quantize(_CURRENCY_QUANTUM, rounding=ROUND_HALF_UP)
+
+
+def _income_skip(cat_name: str, desc: str, amount: Decimal) -> bool:
     low = f"{cat_name} {desc}".lower()
-    if any(w in low for w in _INCOME_SKIP_ALWAYS):
+    # Tax and fee entries must never be filtered, even when the description says "transfer".
+    if any(word in low for word in _INCOME_DEDUCTION_WORDS):
+        return False
+    if any(word in low for word in _INCOME_SKIP_ALWAYS):
         return True
-    # Выплата курьеру (вывод денег) уменьшает баланс — это не доход.
     if "выплат" in low and amount < 0:
         return True
     return False
@@ -6746,6 +6804,77 @@ async def _get_driver_income(
 
 
 
+_TRANSACTION_CATEGORY_CACHE: dict[str, dict[str, Any]] = {}
+_TRANSACTION_CATEGORY_LOCKS: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+_TRANSACTION_CATEGORY_CACHE_TTL_SEC = 6 * 60 * 60
+
+
+async def _get_transaction_category_groups(
+    session: aiohttp.ClientSession,
+    park: dict[str, str],
+) -> dict[str, str]:
+    """Map Fleet category IDs to category groups so signed fee debits are always counted."""
+    park_id = str(park["park_id"])
+    cached = _TRANSACTION_CATEGORY_CACHE.get(park_id)
+    now = time.time()
+    if (
+        isinstance(cached, dict)
+        and isinstance(cached.get("groups"), dict)
+        and now - float(cached.get("updated_at") or 0) < _TRANSACTION_CATEGORY_CACHE_TTL_SEC
+    ):
+        return cached["groups"]
+
+    async with _TRANSACTION_CATEGORY_LOCKS[park_id]:
+        cached = _TRANSACTION_CATEGORY_CACHE.get(park_id)
+        now = time.time()
+        if (
+            isinstance(cached, dict)
+            and isinstance(cached.get("groups"), dict)
+            and now - float(cached.get("updated_at") or 0) < _TRANSACTION_CATEGORY_CACHE_TTL_SEC
+        ):
+            return cached["groups"]
+        try:
+            data = await _post_fleet_with_retry(
+                session,
+                park,
+                "/v2/parks/transactions/categories/list",
+                {
+                    "query": {
+                        "park": {"id": park_id},
+                        "category": {"is_affecting_driver_balance": True},
+                    }
+                },
+                max_attempts=2,
+                request_timeout_sec=15,
+            )
+            categories = data.get("categories") or []
+            groups = {
+                str(item.get("id")): str(item.get("group_id") or "").strip().lower()
+                for item in categories
+                if isinstance(item, dict) and item.get("id")
+            }
+            _TRANSACTION_CATEGORY_CACHE[park_id] = {"updated_at": now, "groups": groups}
+            logger.info(
+                "Fleet transaction categories loaded: park=%s categories=%s fee_categories=%s",
+                park_id,
+                len(groups),
+                sum(1 for group in groups.values() if group in ("platform_fees", "partner_fees")),
+            )
+            return groups
+        except Exception as exc:
+            if isinstance(cached, dict) and isinstance(cached.get("groups"), dict):
+                logger.warning(
+                    "Fleet transaction categories unavailable: use cached park=%s error=%s",
+                    park_id, type(exc).__name__,
+                )
+                return cached["groups"]
+            logger.warning(
+                "Fleet transaction categories unavailable: park=%s error=%s; use transaction descriptions",
+                park_id, type(exc).__name__,
+            )
+            return {}
+
+
 async def _get_driver_income_refresh(
     session: aiohttp.ClientSession,
     park: dict[str, str],
@@ -6765,19 +6894,30 @@ async def _get_driver_income_refresh(
     txs = await _get_cached_driver_transactions(
         session, park, driver_id, force_refresh=force_refresh
     )
+    category_groups = await _get_transaction_category_groups(session, park)
 
     previous_week_start = week_start - timedelta(days=7)
-    totals = {"today": 0.0, "week": 0.0, "prev_week": 0.0, "month": 0.0}
-    weekday_sums: dict[int, float] = defaultdict(float)
+    totals = {key: Decimal("0") for key in ("today", "week", "prev_week", "month")}
+    weekday_sums: dict[int, Decimal] = defaultdict(Decimal)
     active_days: set[str] = set()
-    categories: dict[str, float] = defaultdict(float)
-    monthly_totals: dict[str, float] = defaultdict(float)
+    categories: dict[str, Decimal] = defaultdict(Decimal)
+    monthly_totals: dict[str, Decimal] = defaultdict(Decimal)
     used = 0
 
     for tx in txs:
-        cat_name = str(tx.get("category_name") or tx.get("category_id") or "").strip()
+        category_id = str(tx.get("category_id") or "").strip()
+        category_group_id = str(
+            tx.get("category_group_id") or category_groups.get(category_id) or ""
+        ).strip().lower()
+        cat_name = " ".join(
+            value for value in (
+                str(tx.get("category_name") or "").strip(),
+                category_id,
+                category_group_id,
+            ) if value
+        )
         desc = str(tx.get("description") or tx.get("comment") or tx.get("reason") or "").strip()
-        amount = _safe_float(tx.get("amount") if tx.get("amount") is not None else tx.get("value"))
+        amount = _decimal_transaction_amount(tx)
         if amount == 0:
             continue
         categories[cat_name or "(без названия)"] += amount
@@ -6803,7 +6943,7 @@ async def _get_driver_income_refresh(
     logger.info(
         "income: категории транзакций за 30 дней (driver %s): %s",
         driver_id,
-        {k: round(v, 2) for k, v in sorted(categories.items(), key=lambda kv: -abs(kv[1]))[:15]},
+        {k: float(_round_money_decimal(v)) for k, v in sorted(categories.items(), key=lambda kv: -abs(kv[1]))[:15]},
     )
 
     best_weekday: Optional[int] = None
@@ -6814,15 +6954,15 @@ async def _get_driver_income_refresh(
 
     current_month_key = now_local.strftime("%Y-%m")
     previous_month_key = (now_local.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
-    monthly_totals[current_month_key] = round(monthly_totals.get(current_month_key, 0.0), 2)
-    monthly_totals[previous_month_key] = round(monthly_totals.get(previous_month_key, 0.0), 2)
+    monthly_totals[current_month_key] = _round_money_decimal(monthly_totals.get(current_month_key, Decimal("0")))
+    monthly_totals[previous_month_key] = _round_money_decimal(monthly_totals.get(previous_month_key, Decimal("0")))
 
     data = {
-        "today": round(totals["today"], 2),
-        "week": round(totals["week"], 2),
-        "prev_week": round(totals["prev_week"], 2),
-        "month": round(totals["month"], 2),
-        "monthly_totals": {key: round(value, 2) for key, value in monthly_totals.items()},
+        "today": float(_round_money_decimal(totals["today"])),
+        "week": float(_round_money_decimal(totals["week"])),
+        "prev_week": float(_round_money_decimal(totals["prev_week"])),
+        "month": float(_round_money_decimal(totals["month"])),
+        "monthly_totals": {key: float(_round_money_decimal(value)) for key, value in monthly_totals.items()},
         "history_days": 60,
         "tx_count": used,
         "best_weekday": best_weekday,
@@ -6838,6 +6978,13 @@ async def _get_driver_income_refresh(
 def _fmt_rub(value: float) -> str:
     sign = "−" if value < 0 else ""
     return f"{sign}{int(round(abs(value))):,}".replace(",", " ") + " ₽"
+
+
+def _fmt_rub_exact(value: Any) -> str:
+    amount = _round_money_decimal(Decimal(str(value or 0)))
+    sign = "−" if amount < 0 else ""
+    formatted = f"{abs(amount):,.2f}".replace(",", " ").replace(".", ",")
+    return f"{sign}{formatted} ₽"
 
 
 def _build_income_text(inc: dict[str, Any]) -> str:
@@ -6859,9 +7006,9 @@ def _build_income_text(inc: dict[str, Any]) -> str:
     lines = [
         "💰 Твой доход в парке",
         "",
-        f"📅 Сегодня: {_fmt_rub(float(inc['today']))}",
-        f"🗓 С начала недели: {_fmt_rub(week)}",
-        f"📆 С начала месяца: {_fmt_rub(float(inc['month']))}",
+        f"📅 Сегодня: {_fmt_rub_exact(inc['today'])}",
+        f"🗓 С начала недели: {_fmt_rub_exact(week)}",
+        f"📆 С начала месяца: {_fmt_rub_exact(inc['month'])}",
     ]
     best = inc.get("best_weekday")
     if best is not None:
@@ -6881,7 +7028,7 @@ async def show_courier_income(chat_id: int | str, driver: dict[str, Any]) -> Non
     balance = _safe_float(driver.get("balance"))
     text = (
         "💰 ТВОЙ ТЕКУЩИЙ БАЛАНС В ПАРКЕ\n\n"
-        f"💳 { _fmt_rub(balance) }\n\n"
+        f"💳 {_fmt_rub_exact(balance)}\n\n"
         "Подробная информация о заказах и заработке — в разделе «📊 Моя статистика»."
     )
     await tg_send_text(chat_id, text, reply_markup=kb_courier_cabinet())
@@ -7675,7 +7822,7 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
         return
 
     if raw_text == "/start" or norm_cmd in ("в начало", "главное меню", "старт", "start", "меню"):
-        await send_start_menu(chat_id, first_name=first_name)
+        await send_start_menu(chat_id, first_name=first_name, force_start=is_adm)
         return
 
     state = get_user_state(chat_id)
@@ -9267,8 +9414,12 @@ class MiniAppRequestError(Exception):
         self.message = message
 
 
-def _validate_miniapp_init_data(raw_init_data: str) -> dict[str, Any]:
-    """Validates Telegram Web App initData using the bot token and Telegram's HMAC scheme."""
+def _validate_miniapp_init_data(
+    raw_init_data: str,
+    max_age_sec: int | None = None,
+) -> dict[str, Any]:
+    """Validates Telegram Web App initData using Telegram's HMAC scheme."""
+    allowed_age = MINI_APP_MAX_INIT_AGE_SEC if max_age_sec is None else max(60, int(max_age_sec))
     if not TELEGRAM_BOT_TOKEN:
         raise MiniAppRequestError(503, "telegram_not_configured", "Бот временно недоступен.")
 
@@ -9312,7 +9463,7 @@ def _validate_miniapp_init_data(raw_init_data: str) -> dict[str, Any]:
         auth_date = 0
 
     now_ts = int(time.time())
-    if auth_date <= 0 or auth_date > now_ts + 60 or now_ts - auth_date > MINI_APP_MAX_INIT_AGE_SEC:
+    if auth_date <= 0 or auth_date > now_ts + 60 or now_ts - auth_date > allowed_age:
         raise MiniAppRequestError(401, "invalid_init_data", "Сессия Telegram устарела. Закрой приложение и открой его заново.")
 
     try:
@@ -9590,7 +9741,12 @@ async def _admin_miniapp_context(request: web.Request) -> tuple[str, dict[str, A
         raise MiniAppRequestError(400, "invalid_request", "Некорректный запрос приложения.")
     if not isinstance(payload, dict):
         raise MiniAppRequestError(400, "invalid_request", "Некорректный запрос приложения.")
-    telegram_user = _validate_miniapp_init_data(str(payload.get("init_data") or ""))
+    # Admin actions use a shorter replay window than the courier cabinet (default: 15 minutes).
+    admin_max_age = int(os.getenv("ADMIN_MINI_APP_MAX_INIT_AGE_SEC", "900"))
+    telegram_user = _validate_miniapp_init_data(
+        str(payload.get("init_data") or ""),
+        max_age_sec=admin_max_age,
+    )
     admin_id = str(int(telegram_user["id"]))
     if not is_admin_user(admin_id, admin_id):
         raise MiniAppRequestError(403, "admin_required", "Доступ разрешён только администраторам Лунапарка.")
@@ -9625,6 +9781,10 @@ async def handle_adminapp_dashboard(request: web.Request) -> web.Response:
     try:
         admin_id, payload = await _admin_miniapp_context(request)
         action = str(payload.get("action") or "dashboard").strip().lower()
+
+        if action == "start":
+            await send_start_menu(admin_id, force_start=True)
+            return web.json_response({"ok": True}, headers={"Cache-Control": "no-store"})
 
         if action == "orders":
             report = await asyncio.wait_for(build_orders_admin_text(force_refresh=True), timeout=90)

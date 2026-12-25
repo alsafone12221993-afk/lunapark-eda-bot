@@ -94,6 +94,55 @@ class RepositoryContracts(unittest.TestCase):
         self.assertNotIn("Выбери раздел личного кабинета:", self.bot)
         self.assertIn('callback_data": "cabinet_back_start"', self.bot)
 
+    def test_admin_permissions_use_only_authenticated_telegram_user_id(self):
+        admin_check = self.bot.split("def is_admin_user(", 1)[1].split("def get_admin_period_days(", 1)[0]
+        super_check = self.bot.split("def is_superadmin_user(", 1)[1].split("def is_admin_user(", 1)[0]
+        self.assertIn('candidate in set(load_admin_config()["admins"])', admin_check)
+        self.assertNotIn("chat_id) in", admin_check)
+        self.assertIn("candidate == SUPERADMIN_ID", super_check)
+        self.assertNotIn("chat_id) ==", super_check)
+        self.assertIn("auth_date", self.bot)
+        self.assertIn("hmac.compare_digest", self.bot)
+        self.assertIn("X-Telegram-Bot-Api-Secret-Token", self.bot)
+
+    def test_admin_access_fails_closed_without_explicit_superadmin_id(self):
+        self.assertIn('SUPERADMIN_ID = os.getenv("SUPERADMIN_ID", "").strip()', self.bot)
+        self.assertIn('if not SUPERADMIN_ID or not SUPERADMIN_ID.isdigit():', self.bot)
+        self.assertIn('admin_set: set[str] = set()', self.bot)
+        self.assertNotIn('SUPERADMIN_ID = os.getenv("SUPERADMIN_ID", "673430213")', self.bot)
+
+    def test_admin_can_return_to_start_from_cabinet_and_miniapp(self):
+        self.assertIn("force_start: bool = False", self.bot)
+        self.assertIn("force_start=True", self.bot)
+        self.assertIn('if action == "start":', self.bot)
+        self.assertIn('data-action="start"', self.admin_js)
+        self.assertIn('tg.close()', self.admin_js)
+
+    def test_net_income_maps_fleet_fee_category_groups(self):
+        self.assertIn('"/v2/parks/transactions/categories/list"', self.bot)
+        self.assertIn('category_groups.get(category_id)', self.bot)
+        self.assertIn('"platform_fees"', self.bot)
+        self.assertIn('"partner_fees"', self.bot)
+        self.assertIn('"is_affecting_driver_balance": True', self.bot)
+
+    def test_admin_init_data_has_shorter_replay_window(self):
+        self.assertIn("max_age_sec: int | None = None", self.bot)
+        self.assertIn('ADMIN_MINI_APP_MAX_INIT_AGE_SEC", "900"', self.bot)
+        self.assertIn("max_age_sec=admin_max_age", self.bot)
+        self.assertIn("now_ts - auth_date > allowed_age", self.bot)
+
+    def test_income_uses_signed_tax_and_commission_transactions_to_kopecks(self):
+        self.assertIn('Decimal("0.01")', self.bot)
+        self.assertIn("ROUND_HALF_UP", self.bot)
+        self.assertIn("def _decimal_transaction_amount(", self.bot)
+        skip_terms = self.bot.split("_INCOME_SKIP_ALWAYS =", 1)[1].splitlines()[0]
+        self.assertNotIn('"налог"', skip_terms)
+        self.assertNotIn('"ндфл"', skip_terms)
+        self.assertIn('_round_money_decimal(totals["month"])', self.bot)
+        self.assertIn("_fmt_rub_exact", self.bot)
+        self.assertIn("minimumFractionDigits: 2", self.app_js)
+        self.assertIn("Чистый доход", self.app_js)
+
     def test_admin_miniapp_is_authenticated_and_routed(self):
         self.assertIn('app.router.add_get("/adminapp"', self.bot)
         self.assertIn('app.router.add_post("/api/adminapp/dashboard"', self.bot)
