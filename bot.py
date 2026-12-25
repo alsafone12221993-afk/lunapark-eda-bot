@@ -46,6 +46,7 @@ from fleet.postgres_workers import (
     postgres_cache_worker as run_postgres_cache_worker,
     postgres_connection_worker as run_postgres_connection_worker,
 )
+from fleet.city_groups import normalize_demand_city_key
 from fleet.cache_utils import (
     fleet_cache_entry_timestamp,
     fleet_datetime_from_cache,
@@ -6167,7 +6168,7 @@ def _demand_order_city(order: dict[str, Any], city_by_driver: dict[str, str]) ->
         or order.get("city_name")
         or profile.get("city")
     )
-    city = _normalize_city_key(str(raw or ""))
+    city = normalize_demand_city_key(str(raw or ""))
     if city:
         return city
     driver_id = str(
@@ -6307,7 +6308,7 @@ async def collect_city_hourly_income_snapshot(
                     if not isinstance(profile, dict):
                         continue
                     driver_id = str(profile.get("id") or "").strip()
-                    city = _normalize_city_key(str(profile.get("city") or ""))
+                    city = normalize_demand_city_key(str(profile.get("city") or ""))
                     if driver_id and city:
                         city_by_driver[driver_id] = city
                         city_profiles[city][f"{park_id}:{driver_id}"] = {
@@ -6491,7 +6492,7 @@ async def collect_city_hourly_income_snapshot(
     supply_semaphore = asyncio.Semaphore(4)
     for city, city_item in cities.items():
         bucket = city_item["hours"].get(rate_hour_key)
-        if not bucket or not bucket.get("orders"):
+        if not bucket or not (bucket.get("orders") or float(bucket.get("income") or 0) > 0):
             continue
         profiles = list(city_profiles.get(city, {}).values())
         profile_park_ids = {str(item["park"]["park_id"]) for item in profiles}
@@ -6611,7 +6612,7 @@ def build_city_hourly_income_report(
 ) -> str:
     errors = errors or []
     lines = [
-        "📊 ДОХОД КУРЬЕРОВ ПО ГОРОДАМ",
+        "📊 ДОХОД КУРЬЕРОВ ПО ГОРОДАМ И РЕГИОНАМ",
         f"Период: последние {len(snapshot.get('hours') or [])} часов · часовой пояс МСК",
         f"Порог уведомления: свыше {int(snapshot.get('threshold_rub_per_hour') or DEMAND_RATE_RUB_PER_HOUR)} ₽ за час на линии",
         "",
@@ -6633,7 +6634,7 @@ def build_city_hourly_income_report(
             mark = " · текущий неполный час" if hour.get("is_current") else ""
             row = (
                 f"   {hour.get('label')}: доход {_fmt_rub(income)} · "
-                f"{orders} заказов · {couriers} курьеров{mark}"
+                f"{orders} завершённых заказов · {couriers} курьеров с заказами{mark}"
             )
             lines.append(row)
             if key == rate_hour_key and bucket.get("income_per_line_hour") is not None:
@@ -6664,7 +6665,8 @@ def build_city_hourly_income_report(
         "",
         "Доход считается по транзакциям Fleet для выполненных заказов с учётом тех же исключений, что и в разделе «Доход».",
         "Почасовой доход ₽/час рассчитывается по фактическому времени на линии всех профилей курьеров города за последний полный час.",
-        "Разбивки по районам и геоячейкам нет — данные собраны целиком по городу.",
+        "Районы одного города объединяются. Москва и Московская область считаются отдельно; города Московской области объединяются в одну группу.",
+        "Доход относится ко времени финансовой транзакции Fleet, а количество заказов — ко времени их завершения; эти часы могут различаться.",
         "Автоматические уведомления отправляются только администраторам, курьерам ничего не отправляется.",
     ])
     return "\n".join(lines)[:14000]
@@ -6706,18 +6708,18 @@ async def notify_admins_about_hourly_income_spikes(
             continue
         if not bucket.get("supply_data_complete"):
             continue
-        if float(bucket.get("transaction_coverage_pct") or 0) < 80:
+        if bucket.get("orders") and float(bucket.get("transaction_coverage_pct") or 0) < 80:
             continue
         alert_key = f"{city}|{target_key}"
         if alert_key in sent:
             continue
         message = (
-            "🚨 ВСПЛЕСК ДОХОДА В ГОРОДЕ\n\n"
-            f"Город: {city}\n"
+            "🚨 ВСПЛЕСК ДОХОДА В ГОРОДЕ / РЕГИОНЕ\n\n"
+            f"Город / регион: {city}\n"
             f"Час: {target_hour.strftime('%H:%M')}–{current_hour.strftime('%H:%M')} МСК\n"
             f"Средний доход на линии: {_fmt_rub(float(rate))}/час\n"
             f"Общий доход курьеров: {_fmt_rub(float(bucket.get('income') or 0))}\n"
-            f"Заказов: {int(bucket.get('orders') or 0)}\n"
+            f"Завершено заказов в этот час: {int(bucket.get('orders') or 0)}\n"
             f"Курьеров на линии: {int(bucket.get('couriers_on_line') or 0)}\n"
             f"Время на линии: {float(bucket.get('supply_hours') or 0):.2f} ч.\n"
             f"Порог: больше {DEMAND_RATE_RUB_PER_HOUR} ₽/час"
