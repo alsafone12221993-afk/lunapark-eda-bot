@@ -14,6 +14,7 @@ class DemandCityGroupingTests(unittest.TestCase):
         self.assertEqual(normalize_demand_city_key("Одинцово"), "Московская область")
         self.assertEqual(normalize_demand_city_key("Домодедово"), "Московская область")
         self.assertEqual(normalize_demand_city_key("Химки"), "Московская область")
+        self.assertEqual(normalize_demand_city_key("МСК область"), "Московская область")
 
     def test_moscow_districts_roll_up_to_moscow(self):
         self.assertEqual(normalize_demand_city_key("Зеленоград"), "Москва")
