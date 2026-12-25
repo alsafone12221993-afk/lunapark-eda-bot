@@ -70,7 +70,7 @@ async def claim_sync_job(
                      LIMIT 1 FOR UPDATE SKIP LOCKED
                    )
                    UPDATE fleet_courier_sync_state AS state
-                   SET lease_until=NOW()+($1*INTERVAL '1 second'), updated_at=NOW()
+                   SET lease_until=NOW()+make_interval(secs => $1::double precision), updated_at=NOW()
                    FROM candidate WHERE state.park_id=candidate.park_id AND state.driver_id=candidate.driver_id
                    RETURNING state.*""", lease_sec)
             return dict(row) if row else None
@@ -106,9 +106,9 @@ async def finish_sync_job(
             if success:
                 await conn.execute(
                     """UPDATE fleet_courier_sync_state SET last_sync_at=NOW(), fail_count=0, last_error=NULL,
-                       lease_until=NULL, next_sync_at=NOW()+(CASE
+                       lease_until=NULL, next_sync_at=NOW()+make_interval(secs => CASE
                          WHEN last_seen_at >= NOW()-INTERVAL '2 hours'
-                           OR LOWER(COALESCE(work_status,'')) IN ('working','работает') THEN $3 ELSE $4 END * INTERVAL '1 second'),
+                           OR LOWER(COALESCE(work_status,'')) IN ('working','работает') THEN $3::double precision ELSE $4::double precision END),
                        updated_at=NOW() WHERE park_id=$1 AND driver_id=$2""",
                     park_id, driver_id, int(active_interval*rand(.9,1.1)), int(idle_interval*rand(.9,1.1)))
             else:
@@ -116,7 +116,7 @@ async def finish_sync_job(
                 delay = min(6*3600, 300*(2**min(count-1,6)))+rand(0,60)
                 await conn.execute(
                     """UPDATE fleet_courier_sync_state SET fail_count=$3,last_error=$4,lease_until=NULL,
-                       next_sync_at=NOW()+($5*INTERVAL '1 second'),updated_at=NOW()
+                       next_sync_at=NOW()+make_interval(secs => $5::double precision),updated_at=NOW()
                        WHERE park_id=$1 AND driver_id=$2""",
                     park_id, driver_id, count, str(error)[:300], int(delay))
         return
