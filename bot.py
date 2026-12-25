@@ -1658,17 +1658,6 @@ def kb_courier_cabinet_inline(chat_id: int | str) -> dict[str, Any]:
     rows: list[list[dict[str, Any]]] = [[
         {"text": "📱 Открыть личный кабинет", "web_app": {"url": MINI_APP_URL}}
     ]]
-    if is_admin_user(chat_id, chat_id):
-        admin_url = _admin_miniapp_url()
-        if admin_url:
-            rows.append([{
-                "text": "🛠 Админ-панель",
-                "web_app": {"url": admin_url},
-            }])
-        rows.append([{
-            "text": "← К старту",
-            "callback_data": "cabinet_back_start",
-        }])
     return {"inline_keyboard": rows}
 
 
