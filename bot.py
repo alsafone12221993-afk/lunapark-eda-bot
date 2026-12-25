@@ -6186,18 +6186,34 @@ async def _fetch_order_transactions(
     unique_ids = list(dict.fromkeys(str(value).strip() for value in order_ids if str(value).strip()))
     for offset in range(0, len(unique_ids), 100):
         batch_ids = unique_ids[offset:offset + 100]
-        data = await _post_fleet_with_retry(
-            session,
-            park,
-            "/v2/parks/orders/transactions/list",
-            {"query": {"park": {"id": park["park_id"], "order": {"ids": batch_ids}}}},
-            max_attempts=3,
-            request_timeout_sec=25,
-        )
-        raw = data.get("transactions") or []
-        if not isinstance(raw, list):
-            raise RuntimeError("Fleet API вернул некорректный список транзакций по заказам")
-        result.extend(item for item in raw if isinstance(item, dict))
+        cursor: str | None = None
+        for page in range(100):
+            payload: dict[str, Any] = {
+                "query": {"park": {"id": park["park_id"], "order": {"ids": batch_ids}}},
+                "limit": 1000,
+            }
+            if cursor:
+                payload["cursor"] = cursor
+            data = await _post_fleet_with_retry(
+                session,
+                park,
+                "/v2/parks/orders/transactions/list",
+                payload,
+                max_attempts=3,
+                request_timeout_sec=25,
+            )
+            raw = data.get("transactions") or []
+            if not isinstance(raw, list):
+                raise RuntimeError("Fleet API вернул некорректный список транзакций по заказам")
+            result.extend(item for item in raw if isinstance(item, dict))
+            next_cursor = str(data.get("cursor") or "").strip()
+            if not next_cursor:
+                break
+            if next_cursor == cursor:
+                raise RuntimeError("Fleet transactions by orders: курсор пагинации не изменился")
+            cursor = next_cursor
+        else:
+            raise RuntimeError("Fleet transactions by orders: превышен предел пагинации (100 страниц)")
     return result
 
 
@@ -6407,19 +6423,32 @@ async def collect_city_hourly_income_snapshot(
                 "orders_without_transactions": 0,
                 "income": Decimal("0"),
                 "courier_ids": set(),
+                "transactions_count": 0,
             },
         )
         hour_bucket["orders"] += 1
+        driver_id = str(order.get("driver_id") or "").strip()
+        if driver_id:
+            hour_bucket["courier_ids"].add(driver_id)
+
         tx_rows = transactions_by_order.get(key) or []
         if not tx_rows:
             hour_bucket["orders_without_transactions"] += 1
             continue
         hour_bucket["orders_with_transactions"] += 1
-        driver_id = str(order.get("driver_id") or "").strip()
-        order_income = Decimal("0")
+
+        # Allocate actual Fleet ledger amounts to the hour of the transaction event,
+        # not to the order completion hour. This matches the time basis of the Income screen.
         for tx in tx_rows:
-            if not driver_id and tx.get("driver_profile_id"):
-                driver_id = str(tx.get("driver_profile_id")).strip()
+            transaction_at = _parse_tx_dt(tx)
+            if transaction_at is None:
+                continue
+            transaction_hour_local = transaction_at.astimezone(MSK_TZ).replace(
+                minute=0, second=0, microsecond=0
+            )
+            transaction_hour_key = transaction_hour_local.isoformat(timespec="seconds")
+            if transaction_hour_key not in hour_keys:
+                continue
             category_id = str(tx.get("category_id") or "").strip()
             category_group = str(
                 tx.get("category_group_id") or _get_cached_transaction_group(order["park_id"], category_id)
@@ -6431,10 +6460,19 @@ async def collect_city_hourly_income_snapshot(
             description = str(tx.get("description") or tx.get("comment") or tx.get("reason") or "").strip()
             amount = _decimal_transaction_amount(tx)
             if amount and not _income_skip(category_name, description, amount):
-                order_income += amount
-        hour_bucket["income"] += order_income
-        if driver_id:
-            hour_bucket["courier_ids"].add(driver_id)
+                income_bucket = city_item["hours"].setdefault(
+                    transaction_hour_key,
+                    {
+                        "orders": 0,
+                        "orders_with_transactions": 0,
+                        "orders_without_transactions": 0,
+                        "income": Decimal("0"),
+                        "courier_ids": set(),
+                        "transactions_count": 0,
+                    },
+                )
+                income_bucket["income"] += amount
+                income_bucket["transactions_count"] += 1
 
     for city, city_item in cities.items():
         for hour_key, bucket in city_item["hours"].items():
