@@ -22,8 +22,15 @@ async def refresh_roster(
             return last_refresh
         if pool is not None:
             rows = [(x["park_id"], x["driver_id"], x["telegram_id"], x["phone"], x["work_status"], x["last_seen_at"]) for x in couriers]
-            if rows:
-                async with pool.acquire() as conn:
+            async with pool.acquire() as conn:
+                # Requeue jobs that were stranded by the old text * interval SQL bug.
+                await conn.execute(
+                    """UPDATE fleet_courier_sync_state
+                       SET next_sync_at=NOW(), lease_until=NULL, fail_count=0,
+                           last_error=NULL, updated_at=NOW()
+                       WHERE last_error LIKE '%operator does not exist: text * interval%'"""
+                )
+                if rows:
                     await conn.executemany(
                         """INSERT INTO fleet_courier_sync_state
                            (park_id, driver_id, telegram_id, phone, work_status, last_seen_at)

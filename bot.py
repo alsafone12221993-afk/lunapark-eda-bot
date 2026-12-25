@@ -427,6 +427,12 @@ PHONE_OWNERS_FILE = _data_file("phone_owners.json")
 BOT_ACTIVITY_FILE = _data_file("bot_user_activity.json")
 BROADCAST_HISTORY_FILE = _data_file("broadcast_history.json")
 
+REFERRAL_BONUS_TEXT = (
+    "🎁 Реферальный бонус Лунапарка\n\n"
+    "Приглашай друзей к нам в парк и получай пожизненно 1% от стоимости каждого выполненного ими заказа.\n\n"
+    "Чтобы подключить участие и закрепить приглашённого за тобой, напиши в поддержку — поможем оформить приглашение."
+)
+
 FLEET_API_URL = "https://fleet-api.taxi.yandex.net"
 
 GOAL_ORDERS = 5
@@ -1025,6 +1031,28 @@ def _save_sheets_history_state(state: dict[str, dict[str, Any]]) -> None:
     _write_json(_SHEETS_HISTORY_STATE_FILE, state)
 
 
+def _parse_park_added_at(profile: dict[str, Any]) -> str | None:
+    """Извлекает дату создания профиля в парке из ответа Fleet API."""
+    nested = profile.get("driver_profile") if isinstance(profile.get("driver_profile"), dict) else profile
+    raw = nested.get("created_date") or nested.get("created_at") or profile.get("park_added_at")
+    if not raw:
+        return None
+    try:
+        if isinstance(raw, (int, float)):
+            dt = datetime.fromtimestamp(float(raw), timezone.utc)
+        else:
+            value = str(raw).strip().replace("Z", "+00:00")
+            try:
+                dt = datetime.fromisoformat(value)
+            except ValueError:
+                dt = datetime.strptime(value[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).isoformat()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
 def _parse_sheets_profile_start(profile: dict[str, Any]) -> str | None:
     for key in (
         "created_date", "created_at", "createdDate", "registered_at",
@@ -1575,7 +1603,8 @@ def kb_courier_cabinet(show_bonus: bool = True) -> dict[str, Any]:
         rows.extend([
             ["📊 Моя статистика", "🎁 Бонус"],
             ["💰 Доход в парке", "⚖️ Корректировки"],
-            ["💬 Чат курьеров", "🎒 Термокороб"],
+            ["💬 Чат курьеров"],
+            ["🎒 Термокороб", "🎁 Реферальный бонус"],
             ["🤖 ИИ-помощник", "❓ Помощь"],
             ["📚 Как работать курьеру"],
         ])
@@ -1583,7 +1612,7 @@ def kb_courier_cabinet(show_bonus: bool = True) -> dict[str, Any]:
         rows.extend([
             ["📊 Моя статистика", "💰 Доход в парке"],
             ["⚖️ Корректировки", "💬 Чат курьеров"],
-            ["🎒 Термокороб"],
+            ["🎒 Термокороб", "🎁 Реферальный бонус"],
             ["🤖 ИИ-помощник", "❓ Помощь"],
             ["📚 Как работать курьеру"],
         ])
@@ -2413,6 +2442,7 @@ def save_user_session(
     username: str = "",
     full_name: str = "",
     bonus_completed: bool | None = None,
+    park_added_at: str | None = None,
 ) -> dict[str, Any]:
     db = _read_json(USERS_FILE, {})
     key = str(chat_id)
@@ -2444,16 +2474,21 @@ def save_user_session(
         entry["full_name"] = full_name.strip()
     if bonus_completed is not None:
         entry["bonus_completed"] = bool(bonus_completed)
-    db[key] = entry
-    _write_json(USERS_FILE, db)
-
-    # Prime the background sync queue immediately when a courier is newly linked.
-    # This avoids waiting for the periodic roster refresh after the first registration.
     current_link = (
         str(entry.get("park_id") or ""),
         str(entry.get("driver_id") or ""),
         normalize_phone(str(entry.get("phone") or "")),
     )
+    if park_added_at:
+        entry["park_added_at"] = str(park_added_at)
+    elif current_link != previous_link and all(current_link):
+        # Do not keep another courier's join date when the binding changes.
+        entry.pop("park_added_at", None)
+    db[key] = entry
+    _write_json(USERS_FILE, db)
+
+    # Prime the background sync queue immediately when a courier is newly linked.
+    # This avoids waiting for the periodic roster refresh after the first registration.
     if all(current_link) and current_link != previous_link:
         try:
             loop = asyncio.get_running_loop()
@@ -2475,18 +2510,36 @@ def get_user_record(chat_id: int | str) -> dict[str, Any]:
 
 
 def get_goal_start_dt(chat_id: int | str) -> datetime:
-    now = datetime.now(timezone.utc)
-    default_start = now - timedelta(days=GOAL_DAYS)
+    """Начало бонусного окна — дата создания профиля курьера в парке."""
+    default_start = datetime.now(timezone.utc) - timedelta(days=GOAL_DAYS)
     rec = get_user_record(chat_id)
-    raw = rec.get("registered_at")
-    if raw:
+    for raw in (rec.get("park_added_at"), rec.get("registered_at")):
+        if not raw:
+            continue
         try:
-            dt = datetime.fromisoformat(str(raw))
-            dt = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-            return min(dt, default_start)
-        except Exception:
-            pass
+            dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            continue
     return default_start
+
+
+def bonus_button_is_available(chat_id: int | str, driver: dict[str, Any] | None = None) -> bool:
+    """Бонус доступен первые 14 дней от создания профиля; администраторам — всегда."""
+    if is_admin_user(chat_id, chat_id):
+        return True
+    rec = get_user_record(chat_id)
+    raw = rec.get("park_added_at") or (driver or {}).get("park_added_at")
+    if not raw:
+        # Пока дату не удалось получить из Fleet API, не скрываем бонус ошибочно.
+        return True
+    try:
+        added_at = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if added_at.tzinfo is None:
+            added_at = added_at.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return True
+    return datetime.now(timezone.utc) < added_at + timedelta(days=GOAL_DAYS)
 
 
 def save_application(lead_payload: dict[str, Any]) -> None:
@@ -4103,6 +4156,7 @@ def _extract_matches_in_park(
                 "park_id": park["park_id"],
                 "park_name": park["name"],
                 "id": profile.get("id"),
+                "park_added_at": _parse_park_added_at(profile),
                 "phone": target_phone,
                 "full_name": " ".join(
                     x for x in [
@@ -4929,6 +4983,7 @@ def track_bot_user_activity(
         "чат курьеров": "💬 Чат курьеров",
         "чат": "💬 Чат курьеров",
         "термокороб": "🎒 Термокороб",
+        "реферальный бонус": "🎁 Реферальный бонус",
         "бонус": "🎁 Бонус",
         "цель": "🎁 Бонус",
         "отмена": "❌ Отмена",
@@ -6217,31 +6272,61 @@ async def demand_monitor_worker() -> None:
 
 
 # ================= ЭКРАНЫ И СЦЕНАРИИ =================
+async def _ensure_park_added_at(chat_id: int | str, driver: dict[str, Any]) -> None:
+    """Однократно подтягивает дату создания профиля для уже привязанных пользователей."""
+    record = get_user_record(chat_id)
+    if record.get("park_added_at"):
+        return
+    parsed_date = _parse_park_added_at(driver)
+    if not parsed_date:
+        park_id = str(driver.get("park_id") or record.get("park_id") or "")
+        driver_id = str(driver.get("id") or record.get("driver_id") or "")
+        phone = normalize_phone(str(driver.get("phone") or record.get("phone") or ""))
+        if park_id and driver_id and phone:
+            try:
+                park = get_park_by_id(park_id)
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=18)) as session:
+                    fresh = await asyncio.wait_for(
+                        _fetch_driver_profile_by_id(session, park, driver_id, phone),
+                        timeout=15,
+                    )
+                parsed_date = _parse_park_added_at(fresh or {})
+                if fresh:
+                    driver.update(fresh)
+            except Exception as exc:
+                logger.warning(
+                    "Не удалось получить дату создания профиля из Fleet API chat_id=%s error=%s",
+                    chat_id, type(exc).__name__,
+                )
+    if parsed_date:
+        driver["park_added_at"] = parsed_date
+        save_user_session(chat_id, park_added_at=parsed_date)
+    else:
+        logger.warning(
+            "Дата добавления курьера в парк пока неизвестна chat_id=%s; бонус не скрываем автоматически",
+            chat_id,
+        )
+
+
 async def should_show_bonus_button(chat_id: int | str, driver: dict[str, Any] | None = None) -> bool:
-    rec = get_user_record(chat_id)
-    if rec.get("bonus_completed"):
-        return False
-    if not driver or driver.get("skip_live_bonus_check") or driver.get("data_stale"):
-        # The cabinet must remain available when Fleet API is temporarily unreachable.
-        # A stale profile is sufficient to display the navigation and existing bonus state.
-        return True
-    try:
-        park = get_park_by_id(driver["park_id"])
-        goal_start = get_goal_start_dt(chat_id)
-        async with aiohttp.ClientSession() as session:
-            stats = await _get_driver_orders_stats(session, park, driver["id"], goal_start_dt=goal_start)
-        done_goal = int(stats.get("completed_goal") or 0)
-        done_7d = int(stats.get("completed_7d") or 0)
-        if done_goal >= GOAL_HIDE_AFTER_ORDERS or done_7d >= 10:
-            save_user_session(chat_id, bonus_completed=True)
-            return False
-    except Exception:
-        pass
-    return True
+    return bonus_button_is_available(chat_id, driver)
 
 
 async def send_start_menu(chat_id: int | str, first_name: str = "друг") -> None:
     clear_user_state(chat_id)
+    record = get_user_record(chat_id)
+    if record.get("phone") and record.get("park_id") and record.get("driver_id"):
+        await show_courier_welcome(
+            chat_id,
+            {
+                "full_name": record.get("full_name") or first_name,
+                "phone": record.get("phone"),
+                "park_id": record.get("park_id"),
+                "id": record.get("driver_id"),
+                "park_added_at": record.get("park_added_at"),
+            },
+        )
+        return
     tpl = random.choice(START_GREETING_VARIANTS)
     await tg_send_text(
         chat_id,
@@ -6305,12 +6390,24 @@ def _pick_courier_greeting(chat_id: int | str) -> str:
 
 
 async def show_courier_welcome(chat_id: int | str, driver: dict[str, Any]) -> None:
+    if MINI_APP_URL:
+        await tg_send_text(
+            chat_id,
+            "✅ Меню курьера обновлено. Все разделы теперь доступны в личном кабинете.",
+            reply_markup={"remove_keyboard": True},
+        )
+    await _ensure_park_added_at(chat_id, driver)
     first_name = _short_first_name(driver.get("full_name") or "друг")
     show_bonus = await should_show_bonus_button(chat_id, driver)
     greeting = _pick_courier_greeting(chat_id).format(name=first_name)
+    cabinet_hint = (
+        "Нажми «📱 Открыть личный кабинет» под этим сообщением. Внутри найдёшь баланс, статистику заказов, доход, километраж, корректировки и бонусы."
+        if MINI_APP_URL else
+        "Для статистики нажми «📊 Моя статистика», для баланса — «💰 Доход в парке», для корректировок — «⚖️ Корректировки». Остальные разделы тоже есть в меню ниже."
+    )
+    greeting = greeting + "\n\n" + cabinet_hint
 
-    # Приветствие и переход в личный кабинет отправляются одним сообщением.
-    # При отключённом Mini App остаётся обычная клавиатура бота.
+    # После подтверждения профиля стартовая клавиатура уже удалена.
     if MINI_APP_URL:
         cabinet_row: list[dict[str, Any]] = [
             {"text": "📱 Открыть личный кабинет", "web_app": {"url": MINI_APP_URL}}
@@ -6321,11 +6418,7 @@ async def show_courier_welcome(chat_id: int | str, driver: dict[str, Any]) -> No
     else:
         reply_markup = kb_courier_cabinet(show_bonus=show_bonus)
 
-    await tg_send_text(
-        chat_id,
-        greeting,
-        reply_markup=reply_markup,
-    )
+    await tg_send_text(chat_id, greeting, reply_markup=reply_markup)
 
 
 def _support_inline_kb() -> dict[str, Any]:
@@ -7059,6 +7152,7 @@ async def get_saved_profile_or_redirect(chat_id: int | str) -> dict[str, Any] | 
             phone=phone,
             park_id=selected_park_id,
             driver_id=selected_driver_id,
+            park_added_at=selected.get("park_added_at"),
         )
         selected["skip_live_bonus_check"] = True
         MINIAPP_DRIVER_PROFILE_CACHE[f"{selected_park_id}:{selected_driver_id}"] = {
@@ -7172,6 +7266,7 @@ async def lookup_and_route_phone(
             park_id=chosen["park_id"],
             driver_id=chosen["id"],
             city=chosen.get("city", ""),
+            park_added_at=chosen.get("park_added_at"),
         )
         await show_courier_welcome(chat_id, chosen)
         return
@@ -7514,7 +7609,7 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
             "сменить номер", "изменить номер аккаунта",
             "моя статистика", "статистика", "доход в парке", "мой доход", "доход",
             "корректировки", "бонус", "цель", "обучение", "группа обучения",
-            "чат курьеров", "чат", "термокороб", "помощь", "начало работы",
+            "чат курьеров", "чат", "термокороб", "реферальный бонус", "реферал", "помощь", "начало работы",
             "справочник курьера", "меню", "в начало", "главное меню", "старт",
         }
         and not (is_adm and (current_admin_step.startswith("admin_") or early_norm_cmd in {
@@ -7558,6 +7653,14 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
             chat_id,
             THERMOBOX_TEXT,
             reply_markup={"inline_keyboard": [[{"text": "🛒 Выбрать точку выдачи", "url": THERMOBOX_URL}]]},
+        )
+        return
+
+    if norm_cmd in ("реферальный бонус", "реферал", "рефералка") and get_user_record(chat_id).get("phone"):
+        await tg_send_text(
+            chat_id,
+            REFERRAL_BONUS_TEXT,
+            reply_markup={"inline_keyboard": [[{"text": "💬 Подключить реферальный бонус", "url": SUPPORT_CHAT_URL}]]},
         )
         return
 
@@ -8195,10 +8298,10 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
         bar = "🟩" * filled + "⬜" * (GOAL_ORDERS - filled)
         start_str = goal_start.astimezone().strftime("%d.%m.%Y")
 
-        if left == 0 or done_7d >= 10:
+        if left == 0:
             save_user_session(chat_id, bonus_completed=True)
-            resp_text = f"🎉 Поздравляем! Цель {GOAL_ORDERS} заказов выполнена — бонус +{GOAL_BONUS} ₽ твой!"
-            await tg_send_text(chat_id, resp_text, reply_markup=kb_courier_cabinet(show_bonus=False))
+            resp_text = f"🎉 Поздравляем! Цель {GOAL_ORDERS} заказов выполнена — бонус +{GOAL_BONUS} ₽ твой! Кнопка останется доступна до окончания 14-дневного периода."
+            await tg_send_text(chat_id, resp_text, reply_markup=kb_courier_cabinet(show_bonus=True))
             return
 
         if not stats["within_goal_window"]:
@@ -8207,7 +8310,7 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
             status_line = f"Осталось выполнить {left} заказ(ов) за {GOAL_DAYS} дней (отсчёт с {start_str}) до бонуса +{GOAL_BONUS} ₽ 💪"
 
         resp_text = (
-            f"🎁 Твой бонус: {GOAL_ORDERS} заказов за {GOAL_DAYS} дней (+{GOAL_BONUS} ₽)\n\n"
+            f"🎁 Твой бонус: {GOAL_ORDERS} заказов за {GOAL_DAYS} дней с даты добавления в парк (+{GOAL_BONUS} ₽)\n\n"
             f"Прогресс: {done} / {GOAL_ORDERS}\n"
             f"{bar}\n\n"
             f"{status_line}"
@@ -8298,6 +8401,7 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
             park_id=chosen["park_id"],
             driver_id=chosen["id"],
             city=chosen.get("city", ""),
+            park_added_at=chosen.get("park_added_at"),
         )
         await show_courier_welcome(chat_id, chosen)
         return
@@ -9439,6 +9543,7 @@ async def _miniapp_context(
             phone=phone,
             park_id=resolved_park_id,
             driver_id=resolved_driver_id,
+            park_added_at=driver.get("park_added_at"),
         )
     park = get_park_by_id(resolved_park_id)
     return chat_id, telegram_user, user_record, driver, park, session, payload
@@ -9735,6 +9840,7 @@ async def handle_miniapp_bootstrap(request: web.Request) -> web.Response:
             request, refresh_profile=False
         )
         del telegram_user, user_record, park, session
+        await _ensure_park_added_at(chat_id, driver)
 
         latest_user_record = get_user_record(chat_id)
         profile_name = str(driver.get("full_name") or "Курьер").strip()
@@ -9760,11 +9866,13 @@ async def handle_miniapp_bootstrap(request: web.Request) -> web.Response:
                 "status": work_status_map.get(work_status_raw.lower(), work_status_raw or "Не указан"),
                 "phone_masked": phone_masked,
                 "balance": round(_safe_float(driver.get("balance")), 2),
+                "park_added_at": latest_user_record.get("park_added_at") or driver.get("park_added_at"),
+                "is_admin": is_admin_user(chat_id, chat_id),
             },
             "income": {"today": None, "week": None, "prev_week": None, "month": None, "stale": False},
             "stats": {"ok": False, "periods": _empty_periods()},
             "bonus": {
-                "visible": False,
+                "visible": bonus_button_is_available(chat_id, driver),
                 "goal_orders": GOAL_ORDERS,
                 "goal_days": GOAL_DAYS,
                 "reward": GOAL_BONUS,
@@ -9777,6 +9885,7 @@ async def handle_miniapp_bootstrap(request: web.Request) -> web.Response:
                 "support": SUPPORT_CHAT_URL,
                 "courier_chat": LUNAPARK_CHAT_URL,
                 "thermobox": THERMOBOX_URL,
+                "referral": SUPPORT_CHAT_URL,
                 "connect": CONNECT_PROFILE_URL,
                 "study": LUNAPARK_STUDY_URL,
                 "support_phone_raw": re.sub(r"\D", "", SUPPORT_PHONE_DISPLAY),
@@ -9921,24 +10030,23 @@ async def handle_miniapp_stats(request: web.Request) -> web.Response:
         latest_user_record = get_user_record(chat_id)
         done_goal = int(stats.get("completed_goal") or 0)
         done_7d = int(stats.get("completed_7d") or 0)
-        bonus_visible = bool(
-            stats.get("ok")
-            and not latest_user_record.get("bonus_completed")
-            and done_goal < GOAL_HIDE_AFTER_ORDERS
-            and done_7d < 10
-        )
+        bonus_visible = bonus_button_is_available(chat_id, driver)
         bonus_start = get_goal_start_dt(chat_id)
         bonus_end = bonus_start + timedelta(days=GOAL_DAYS)
         now_utc = datetime.now(timezone.utc)
         days_left = max(0, int((bonus_end - now_utc).total_seconds() // 86400) + 1)
         left_orders = max(0, GOAL_ORDERS - done_goal)
-        if now_utc <= bonus_end:
+        if stats.get("ok") and left_orders == 0:
+            bonus_status = f"🎉 Цель выполнена! Бонус +{_fmt_rub(GOAL_BONUS)} ₽ твой. Кнопка доступна до окончания 14-дневного периода."
+        elif now_utc < bonus_end:
             bonus_status = (
-                f"Осталось выполнить {left_orders} заказов за {GOAL_DAYS} дней "
-                f"до бонуса +{_fmt_rub(GOAL_BONUS)}. Дней осталось: {days_left}."
+                f"Осталось выполнить {left_orders} заказов до {GOAL_ORDERS} за 14 дней "
+                f"с даты добавления в парк. Бонус — +{_fmt_rub(GOAL_BONUS)} ₽. Дней осталось: {days_left}."
+                if stats.get("ok") else
+                "Бонус действует 14 дней с даты добавления в парк. Прогресс временно не удалось обновить — попробуй позже."
             )
         else:
-            bonus_status = "Срок выполнения цели завершён."
+            bonus_status = "Срок выполнения бонусной цели завершён."
 
         payload = {
             "ok": True,
