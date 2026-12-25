@@ -56,6 +56,10 @@
     {
       id: "box", icon: "🎒", title: "Термокороб",
       body: "Для доставки понадобится термокороб. В Лунапарке его можно приобрести в офисе по адресу: Оптиков, д. 1, корп. 3, оф. 24. Стоимость — 1000 ₽. Наличие обязательно уточняй заранее. Также можно воспользоваться ссылкой на точки выдачи."
+    },
+    {
+      id: "referral", icon: "🎁", title: "Реферальный бонус",
+      body: "Приглашай друзей в ЛунапаркЕда и получай пожизненно 1% от стоимости каждого выполненного ими заказа.\n\nЧтобы подключить участие и закрепить приглашённого за тобой, напиши в поддержку — поможем оформить приглашение."
     }
   ];
 
@@ -294,15 +298,17 @@
       : "";
 
     let bonusHtml = "";
-    if (state.statsLoaded && bonus.visible) {
+    if (bonus.visible) {
+      const hasProgress = bonus.done !== null && bonus.done !== undefined;
       const done = Number(bonus.done || 0);
       const goal = Math.max(1, Number(bonus.goal_orders || 1));
       const width = Math.min(100, Math.round(done / goal * 100));
       bonusHtml = '<section class="section"><div class="promo-card"><div class="promo-top"><div class="promo-title">🎁 Твой бонус за заказы</div>' +
         '<div class="promo-reward">+' + money(bonus.reward).replace(" ₽", " ₽") + '</div></div>' +
         '<div class="promo-text">' + escapeHtml(bonus.status_text || ("Выполни " + goal + " заказов за " + bonus.goal_days + " дней.")) + '</div>' +
-        '<div class="progress-track"><div class="progress-fill" style="width:' + width + '%"></div></div>' +
-        '<div class="progress-caption"><span>' + done + ' из ' + goal + ' заказов</span><span>' + width + '%</span></div></div></section>';
+        (hasProgress ? '<div class="progress-track"><div class="progress-fill" style="width:' + width + '%"></div></div>' +
+          '<div class="progress-caption"><span>' + done + ' из ' + goal + ' заказов</span><span>' + width + '%</span></div>' : '') +
+        '</div></section>';
     }
 
     let statsPreview = "";
@@ -346,7 +352,9 @@
       '<button class="quick-card" data-tab="help"><span class="quick-icon">🤖</span><span class="quick-title">ИИ-помощник</span></button>' +
       '<button class="quick-card" data-tab="help"><span class="quick-icon">📚</span><span class="quick-title">Обучение</span></button>' +
       '<a class="quick-card" href="' + escapeHtml((d.links || {}).support || "#") + '" target="_blank" rel="noopener"><span class="quick-icon">💬</span><span class="quick-title">Поддержка</span></a>' +
+      (bonus.visible ? '<button class="quick-card" data-tab="stats"><span class="quick-icon">🎁</span><span class="quick-title">Бонус</span></button>' : '') +
       '<button class="quick-card" data-guide="box"><span class="quick-icon">🎒</span><span class="quick-title">Термокороб</span></button>' +
+      '<button class="quick-card" data-guide="referral"><span class="quick-icon">🎁</span><span class="quick-title">Реферальный бонус</span></button>' +
       '</div></section><div class="footnote">Данные автоматически обновляются каждые 2 минуты, пока кабинет открыт.</div>';
   }
 
@@ -475,7 +483,11 @@
     return renderTopbar() + '<button class="section-link" data-tab="help">← Назад к помощи</button>' +
       '<div class="guide-detail"><div class="guide-detail-icon">' + guide.icon + '</div><h1>' + escapeHtml(guide.title) + '</h1>' +
       '<div class="guide-body">' + escapeHtml(guide.body).replace(/\n/g, "<br><br>") + '</div>' +
-      (guide.id === "box" ? '<div class="link-stack"><a class="action-link" href="' + escapeHtml((state.data.links || {}).thermobox || "#") + '" target="_blank" rel="noopener">Выбрать точку выдачи <span>↗</span></a></div>' : '') +
+      (guide.id === "box"
+        ? '<div class="link-stack"><a class="action-link" href="' + escapeHtml((state.data.links || {}).thermobox || "#") + '" target="_blank" rel="noopener">Выбрать точку выдачи <span>↗</span></a></div>'
+        : (guide.id === "referral"
+          ? '<div class="link-stack"><a class="action-link" href="' + escapeHtml((state.data.links || {}).referral || (state.data.links || {}).support || "#") + '" target="_blank" rel="noopener">Подключить реферальный бонус <span>↗</span></a></div>'
+          : '')) +
       '<button class="primary-button" data-tab="help">Вернуться к инструкциям</button></div>' +
       '<section class="section"><a class="action-link" href="' + escapeHtml((state.data.links || {}).study || "#") +
       '" target="_blank" rel="noopener">Открыть группу обучения <span>↗</span></a></section>';
