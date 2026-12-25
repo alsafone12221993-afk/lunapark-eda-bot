@@ -1621,14 +1621,11 @@ def kb_edit_field_choice(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def kb_courier_cabinet(show_bonus: bool = True) -> dict[str, Any]:
-    # Keep a persistent Telegram Web App entry in the chat keyboard.
+    # Reply-keyboard WebApp buttons do not provide signed initData. Remove any
+    # old persistent keyboard; the authenticated app is opened from an inline
+    # WebApp button or the Telegram chat menu button instead.
     if MINI_APP_URL:
-        keyboard = _reply_kb([[
-            {"text": "📱 Открыть личный кабинет", "web_app": {"url": MINI_APP_URL}}
-        ]])
-        keyboard["is_persistent"] = True
-        keyboard["input_field_placeholder"] = "Открыть личный кабинет"
-        return keyboard
+        return {"remove_keyboard": True}
 
     # Fallback for deployments where Mini App is not configured.
     rows: list[list[str | dict[str, Any]]] = []
@@ -1651,6 +1648,28 @@ def kb_courier_cabinet(show_bonus: bool = True) -> dict[str, Any]:
         ])
     rows.append(["⬅️ В начало"])
     return _reply_kb(rows)
+
+
+def kb_courier_cabinet_inline(chat_id: int | str) -> dict[str, Any]:
+    """Authenticated launch buttons for courier and admin Mini Apps."""
+    if not MINI_APP_URL:
+        return kb_courier_cabinet()
+
+    rows: list[list[dict[str, Any]]] = [[
+        {"text": "📱 Открыть личный кабинет", "web_app": {"url": MINI_APP_URL}}
+    ]]
+    if is_admin_user(chat_id, chat_id):
+        admin_url = _admin_miniapp_url()
+        if admin_url:
+            rows.append([{
+                "text": "🛠 Админ-панель",
+                "web_app": {"url": admin_url},
+            }])
+        rows.append([{
+            "text": "← К старту",
+            "callback_data": "cabinet_back_start",
+        }])
+    return {"inline_keyboard": rows}
 
 
 def kb_courier_guide() -> dict[str, Any]:
@@ -7186,24 +7205,45 @@ async def show_courier_welcome(chat_id: int | str, driver: dict[str, Any]) -> No
     show_bonus = await should_show_bonus_button(chat_id, driver)
     greeting = _pick_courier_greeting(chat_id).format(name=first_name)
     cabinet_hint = (
-        "Личный кабинет всегда доступен через постоянную кнопку «📱 Открыть личный кабинет» внизу чата или через меню Telegram."
+        "Открой личный кабинет кнопкой под этим сообщением или через кнопку «Кабинет» в меню Telegram."
         if MINI_APP_URL else
         "Для статистики нажми «📊 Моя статистика», для баланса — «💰 Доход в парке», для корректировок — «⚖️ Корректировки». Остальные разделы тоже есть в меню ниже."
     )
     greeting = greeting + "\n\n" + cabinet_hint
 
     if MINI_APP_URL and WAZZUP_ENABLED:
-        # Wazzup cannot launch Telegram Web Apps from a reply-keyboard button;
-        # use a URL button that remains attached to the welcome message.
-        reply_markup = {
-            "inline_keyboard": [[
-                {"text": "📱 Открыть личный кабинет", "url": MINI_APP_URL}
-            ]]
-        }
-    else:
-        reply_markup = kb_courier_cabinet(show_bonus=show_bonus)
+        # Keep Wazzup's existing URL-button transport unchanged.
+        await tg_send_text(
+            chat_id,
+            greeting,
+            reply_markup={
+                "inline_keyboard": [[
+                    {"text": "📱 Открыть личный кабинет", "url": MINI_APP_URL}
+                ]]
+            },
+        )
+        return
 
-    await tg_send_text(chat_id, greeting, reply_markup=reply_markup)
+    if MINI_APP_URL:
+        # Clear the obsolete reply-keyboard WebApp button: Telegram does not
+        # supply initData when a Mini App is launched from a reply-keyboard button.
+        await tg_send_text(
+            chat_id,
+            greeting,
+            reply_markup={"remove_keyboard": True},
+        )
+        await tg_send_text(
+            chat_id,
+            "Личный кабинет Лунапарка:",
+            reply_markup=kb_courier_cabinet_inline(chat_id),
+        )
+        return
+
+    await tg_send_text(
+        chat_id,
+        greeting,
+        reply_markup=kb_courier_cabinet(show_bonus=show_bonus),
+    )
 
 
 def _support_inline_kb() -> dict[str, Any]:
@@ -10413,7 +10453,14 @@ async def handle_miniapp_index(request: web.Request) -> web.Response:
     path = os.path.join(MINI_APP_DIR, "index.html")
     if not os.path.isfile(path):
         return web.Response(text="Mini App assets are missing", status=404)
-    return web.FileResponse(path, headers={"Cache-Control": "no-cache"})
+    return web.FileResponse(
+        path,
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
+    )
 
 
 async def handle_miniapp_css(request: web.Request) -> web.Response:
@@ -10421,7 +10468,14 @@ async def handle_miniapp_css(request: web.Request) -> web.Response:
     path = os.path.join(MINI_APP_DIR, "app.css")
     if not os.path.isfile(path):
         return web.Response(text="Mini App stylesheet is missing", status=404)
-    return web.FileResponse(path, headers={"Cache-Control": "public, max-age=300"})
+    return web.FileResponse(
+        path,
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
+    )
 
 
 async def handle_miniapp_js(request: web.Request) -> web.Response:
@@ -10429,7 +10483,14 @@ async def handle_miniapp_js(request: web.Request) -> web.Response:
     path = os.path.join(MINI_APP_DIR, "app.js")
     if not os.path.isfile(path):
         return web.Response(text="Mini App script is missing", status=404)
-    return web.FileResponse(path, headers={"Cache-Control": "public, max-age=300"})
+    return web.FileResponse(
+        path,
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
+    )
 
 
 async def _admin_miniapp_context(request: web.Request) -> tuple[str, dict[str, Any]]:
