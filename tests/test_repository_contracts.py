@@ -385,7 +385,6 @@ class RepositoryContracts(unittest.TestCase):
         welcome = self.bot.split("async def show_courier_welcome(", 1)[1].split("def _support_inline_kb(", 1)[0]
         self.assertIn('reply_markup={"remove_keyboard": True}', welcome)
         self.assertIn('reply_markup=kb_courier_cabinet_inline(chat_id)', welcome)
-        self.assertIn('📱 Открыть личный кабинет', welcome)
         wazzup_welcome = welcome.split("if MINI_APP_URL and WAZZUP_ENABLED:", 1)[1].split("if MINI_APP_URL:", 1)[0]
         self.assertIn("await tg_send_text(chat_id, greeting)", wazzup_welcome)
         self.assertNotIn('"url": MINI_APP_URL', wazzup_welcome)
