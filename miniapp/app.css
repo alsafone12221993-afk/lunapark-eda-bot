@@ -493,3 +493,58 @@ html, body, button, input, textarea {
 .recommendation-time { margin-top:12px; font:500 27px var(--font-mono); letter-spacing:-.06em; }
 .recommendation-metric { margin-top:7px; font-size:12px; font-weight:800; }
 .recommendation-caption { margin-top:5px; color:var(--muted); font-size:10px; }
+
+
+/* Subtle Cupertino-style winter snowfall, behind the interface. */
+body {
+  position: relative;
+  isolation: isolate;
+}
+body::before,
+body::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  background-repeat: repeat;
+  will-change: background-position;
+}
+body::before {
+  opacity: .48;
+  background-image:
+    radial-gradient(2px 2px at 18px 24px, rgba(255,255,255,.82) 98%, transparent),
+    radial-gradient(1.5px 1.5px at 92px 118px, rgba(224,240,255,.72) 98%, transparent),
+    radial-gradient(2px 2px at 174px 62px, rgba(255,255,255,.76) 98%, transparent),
+    radial-gradient(1px 1px at 238px 176px, rgba(255,255,255,.68) 98%, transparent);
+  background-size: 280px 220px;
+  animation: lunapark-snow-far 17s linear infinite;
+}
+body::after {
+  opacity: .34;
+  background-image:
+    radial-gradient(2.5px 2.5px at 44px 70px, rgba(255,255,255,.9) 98%, transparent),
+    radial-gradient(2px 2px at 142px 18px, rgba(220,238,255,.8) 98%, transparent),
+    radial-gradient(1.5px 1.5px at 216px 132px, rgba(255,255,255,.82) 98%, transparent);
+  background-size: 320px 260px;
+  animation: lunapark-snow-near 11s linear infinite;
+}
+.app-shell {
+  position: relative;
+  z-index: 2;
+}
+.bottom-nav {
+  z-index: 10;
+}
+@keyframes lunapark-snow-far {
+  from { background-position: 0 -220px; }
+  to { background-position: 35px 0; }
+}
+@keyframes lunapark-snow-near {
+  from { background-position: 0 -260px; }
+  to { background-position: -48px 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  body::before,
+  body::after { animation: none; }
+}
