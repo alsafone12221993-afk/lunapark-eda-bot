@@ -245,14 +245,17 @@
   }
 
   function navigateBack() {
-    if (state.view === "adjustments") {
+    const returnedFromAdjustments = state.view === "adjustments";
+    if (returnedFromAdjustments) {
       state.view = "home";
+      state.statsLoaded = false;
     } else if (state.view === "guide") {
       state.view = "help";
     } else {
       state.view = "home";
     }
     render();
+    if (returnedFromAdjustments) void loadStats(false);
   }
 
   function syncTelegramBackButton() {
@@ -344,7 +347,7 @@
       '<button class="quick-card" data-tab="help"><span class="quick-icon">📚</span><span class="quick-title">Обучение</span></button>' +
       '<a class="quick-card" href="' + escapeHtml((d.links || {}).support || "#") + '" target="_blank" rel="noopener"><span class="quick-icon">💬</span><span class="quick-title">Поддержка</span></a>' +
       '<button class="quick-card" data-guide="box"><span class="quick-icon">🎒</span><span class="quick-title">Термокороб</span></button>' +
-      '</div></section><div class="footnote">Данные автоматически обновляются каждые 5 минут, пока кабинет открыт.</div>';
+      '</div></section><div class="footnote">Данные автоматически обновляются каждые 2 минуты, пока кабинет открыт.</div>';
   }
 
   function renderStats() {
