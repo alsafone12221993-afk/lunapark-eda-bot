@@ -7214,11 +7214,31 @@ async def show_courier_welcome(chat_id: int | str, driver: dict[str, Any]) -> No
     greeting = greeting + "\n\n" + cabinet_hint
 
     if MINI_APP_URL and WAZZUP_ENABLED:
-        # Wazzup's buttonsObject supports URL/callback buttons, not Telegram's
-        # WebApp button. A normal URL does not carry signed Telegram initData,
-        # so never launch the authenticated Mini App from a Wazzup URL button.
-        # The native Telegram menu button is configured with type=web_app at startup.
-        await tg_send_text(chat_id, greeting)
+        # Wazzup cannot send Telegram WebApp buttons and cannot reliably remove
+        # an old Telegram reply keyboard. Wazzup webhook chatId is the numeric
+        # Telegram peer ID, so use Telegram Bot API for this one-time cabinet
+        # welcome: remove the stale reply keyboard, then send a signed WebApp
+        # inline button. Keep Wazzup for ordinary conversation messages.
+        telegram_chat_id = str(chat_id).strip()
+        if TELEGRAM_BOT_TOKEN and telegram_chat_id.lstrip("-").isdigit():
+            await tg_send_text(
+                telegram_chat_id,
+                greeting,
+                reply_markup={"remove_keyboard": True},
+                telegram_only=True,
+            )
+            await tg_send_text(
+                telegram_chat_id,
+                "Личный кабинет Лунапарка:",
+                reply_markup=kb_courier_cabinet_inline(telegram_chat_id),
+                telegram_only=True,
+            )
+        else:
+            logger.error(
+                "Mini App launch: Wazzup chat_id is not a numeric Telegram ID; "
+                "cannot remove old reply keyboard or send authenticated WebApp button"
+            )
+            await tg_send_text(chat_id, greeting)
         return
 
     if MINI_APP_URL:
