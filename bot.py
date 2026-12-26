@@ -1651,13 +1651,22 @@ def kb_courier_cabinet(show_bonus: bool = True) -> dict[str, Any]:
 
 
 def kb_courier_cabinet_inline(chat_id: int | str) -> dict[str, Any]:
-    """Authenticated launch buttons for courier and admin Mini Apps."""
+    """Show courier cabinet to everyone and admin controls only to authorized admins."""
     if not MINI_APP_URL:
         return kb_courier_cabinet()
 
     rows: list[list[dict[str, Any]]] = [[
         {"text": "📱 Открыть личный кабинет", "web_app": {"url": MINI_APP_URL}}
     ]]
+    if is_admin_user(chat_id, chat_id):
+        admin_url = _admin_miniapp_url()
+        if admin_url:
+            rows.append([
+                {"text": "🛠 Открыть админ-панель", "web_app": {"url": admin_url}}
+            ])
+        rows.append([
+            {"text": "⬅️ К старту", "callback_data": "cabinet_back_start"}
+        ])
     return {"inline_keyboard": rows}
 
 
