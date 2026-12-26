@@ -10459,9 +10459,13 @@ def _miniapp_error_response(exc: MiniAppRequestError) -> web.Response:
 
 
 async def handle_miniapp_index(request: web.Request) -> web.Response:
-    del request
     path = os.path.join(MINI_APP_DIR, "index.html")
-    if not os.path.isfile(path):
+    exists = os.path.isfile(path)
+    logger.info(
+        "Mini App HTTP: method=%s path=%s asset=index.html exists=%s user_agent=%s",
+        request.method, request.path, exists, request.headers.get("User-Agent", "")[:180],
+    )
+    if not exists:
         return web.Response(text="Mini App assets are missing", status=404)
     return web.FileResponse(
         path,
@@ -10474,9 +10478,10 @@ async def handle_miniapp_index(request: web.Request) -> web.Response:
 
 
 async def handle_miniapp_css(request: web.Request) -> web.Response:
-    del request
     path = os.path.join(MINI_APP_DIR, "app.css")
-    if not os.path.isfile(path):
+    exists = os.path.isfile(path)
+    logger.info("Mini App HTTP: method=%s path=%s asset=app.css exists=%s", request.method, request.path, exists)
+    if not exists:
         return web.Response(text="Mini App stylesheet is missing", status=404)
     return web.FileResponse(
         path,
@@ -10489,9 +10494,10 @@ async def handle_miniapp_css(request: web.Request) -> web.Response:
 
 
 async def handle_miniapp_js(request: web.Request) -> web.Response:
-    del request
     path = os.path.join(MINI_APP_DIR, "app.js")
-    if not os.path.isfile(path):
+    exists = os.path.isfile(path)
+    logger.info("Mini App HTTP: method=%s path=%s asset=app.js exists=%s", request.method, request.path, exists)
+    if not exists:
         return web.Response(text="Mini App script is missing", status=404)
     return web.FileResponse(
         path,
