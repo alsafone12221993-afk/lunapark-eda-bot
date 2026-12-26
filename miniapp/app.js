@@ -4,6 +4,21 @@
 
   const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
   const root = document.getElementById("app");
+  window.addEventListener("error", function (event) {
+    console.error("LUNAPARK Mini App JS error:", event.message || "unknown", event.filename || "", event.lineno || 0);
+    if (root) {
+      root.innerHTML = '<div class="state-screen"><div class="error-state"><h2>Не удалось запустить кабинет</h2><p>Ошибка загрузки интерфейса. Закрой приложение и открой его заново. Если ошибка повторится, сообщи в поддержку.</p></div></div>';
+    }
+  });
+  window.addEventListener("unhandledrejection", function (event) {
+    const reason = event.reason;
+    console.error("LUNAPARK Mini App unhandled rejection:", reason && reason.message ? reason.message : reason);
+  });
+  console.info("LUNAPARK Mini App: JavaScript запущен", {
+    telegramAvailable: Boolean(window.Telegram && window.Telegram.WebApp),
+    initDataAvailable: Boolean(window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.initData),
+    path: window.location.pathname
+  });
   const requestedView = new URLSearchParams(window.location.search).get("view");
   const initialView = requestedView === "stats" ? "stats" : "home";
   const state = {
