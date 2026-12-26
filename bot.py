@@ -11501,14 +11501,20 @@ async def _build_slot_completion_text(
 
 
 async def _process_courier_slot_status(job: dict[str, Any], driver: dict[str, Any]) -> bool:
-    """Track a slot transition; return True while the 20-minute exit check is pending."""
+    """Track Fleet work_status transitions and log every meaningful state change."""
     park_id = str(job.get("park_id") or "")
     driver_id = str(job.get("driver_id") or "")
     telegram_id = str(job.get("telegram_id") or "")
     if not (park_id and driver_id and telegram_id):
+        logger.warning(
+            "Slot monitor skipped: missing identifiers park=%s driver=%s telegram_id_present=%s",
+            bool(park_id), bool(driver_id), bool(telegram_id),
+        )
         return False
+
     state_key = f"{park_id}:{driver_id}"
-    current_status = str(driver.get("work_status") or "")
+    raw_status = driver.get("work_status")
+    current_status = str(raw_status or "").strip()
     now = datetime.now(timezone.utc)
 
     async with _SLOT_NOTIFICATION_LOCKS[state_key]:
@@ -11519,9 +11525,40 @@ async def _process_courier_slot_status(job: dict[str, Any], driver: dict[str, An
         if not isinstance(current_state, dict):
             current_state = {}
 
+        previous_status = str(current_state.get("last_status") or "")
         updated_state, action, keep_polling = observe_slot_status(
             current_state, current_status, now, SLOT_EXIT_CONFIRMATION_SECONDS
         )
+        pending_at = parse_slot_datetime(updated_state.get("pending_exit_at"))
+        pending_elapsed = (
+            max(0, int((now - pending_at).total_seconds())) if pending_at else 0
+        )
+        if action == "unknown":
+            if previous_status != "unknown":
+                logger.warning(
+                    "Slot monitor cannot classify Fleet work_status: park=%s driver=%s raw_status=%r driver_keys=%s",
+                    park_id, driver_id, raw_status, sorted(str(key) for key in driver.keys())[:30],
+                )
+        elif action == "working" and previous_status != "working":
+            logger.info(
+                "Slot status transition: park=%s driver=%s status=working session_started_at=%s",
+                park_id, driver_id, updated_state.get("started_at"),
+            )
+        elif action == "pending_exit" and previous_status != "not_working":
+            logger.info(
+                "Slot exit detected: park=%s driver=%s status=not_working confirmation_seconds=%s pending_exit_at=%s",
+                park_id, driver_id, SLOT_EXIT_CONFIRMATION_SECONDS, updated_state.get("pending_exit_at"),
+            )
+        elif action == "pending_exit" and pending_elapsed >= SLOT_EXIT_CONFIRMATION_SECONDS:
+            logger.info(
+                "Slot exit confirmation due: park=%s driver=%s elapsed_seconds=%s",
+                park_id, driver_id, pending_elapsed,
+            )
+        elif action == "terminal" and previous_status != "terminal":
+            logger.warning(
+                "Slot monitor stopped for terminal Fleet status: park=%s driver=%s raw_status=%r",
+                park_id, driver_id, raw_status,
+            )
 
         if action != "confirmed_exit":
             if updated_state != current_state:
@@ -11538,47 +11575,60 @@ async def _process_courier_slot_status(job: dict[str, Any], driver: dict[str, An
                     or updated_state.get("last_notification_session_id") == session_id
                 )
             )
+            logger.info(
+                "Slot exit confirmed: park=%s driver=%s telegram_id=%s session=%s notifications_enabled=%s already_attempted=%s elapsed_seconds=%s",
+                park_id, driver_id, telegram_id, session_id, enabled, already_attempted, pending_elapsed,
+            )
             if enabled and session_id and not already_attempted:
-                report_text = await _build_slot_completion_text(
-                    get_park_by_id(park_id), driver_id, driver, updated_state
-                )
-                updated_state["notification_attempted_session_id"] = session_id
-                updated_state["notification_attempted_at"] = now.isoformat(timespec="seconds")
-                updated_state = complete_slot_state(updated_state, now, "sending")
-                updated_state["last_notification_session_id"] = session_id
-                all_states[state_key] = updated_state
-                _save_slot_notification_states(all_states)
+                try:
+                    report_text = await _build_slot_completion_text(
+                        get_park_by_id(park_id), driver_id, driver, updated_state
+                    )
+                    updated_state["notification_attempted_session_id"] = session_id
+                    updated_state["notification_attempted_at"] = now.isoformat(timespec="seconds")
+                    updated_state = complete_slot_state(updated_state, now, "sending")
+                    updated_state["last_notification_session_id"] = session_id
+                    all_states[state_key] = updated_state
+                    _save_slot_notification_states(all_states)
 
-                if WAZZUP_ENABLED:
-                    send_result = await wazzup_send_message(
-                        telegram_id,
-                        report_text,
-                    )
-                    delivered = bool(send_result.get("ok"))
-                else:
-                    message_id = await tg_send_text(
-                        telegram_id,
-                        report_text,
-                        telegram_only=True,
-                    )
-                    delivered = bool(message_id)
-                result = "sent" if delivered else "failed"
-                updated_state["last_notification_result"] = result
-                all_states[state_key] = updated_state
-                _save_slot_notification_states(all_states)
-                if result == "sent":
-                    logger.info(
-                        "Slot notification delivered: park=%s driver=%s telegram_id=%s session=%s",
+                    if WAZZUP_ENABLED:
+                        send_result = await wazzup_send_message(telegram_id, report_text)
+                        delivered = bool(send_result.get("ok"))
+                    else:
+                        message_id = await tg_send_text(
+                            telegram_id, report_text, telegram_only=True
+                        )
+                        delivered = bool(message_id)
+                    result = "sent" if delivered else "failed"
+                    updated_state["last_notification_result"] = result
+                    all_states[state_key] = updated_state
+                    _save_slot_notification_states(all_states)
+                    if delivered:
+                        logger.info(
+                            "Slot notification delivered: park=%s driver=%s telegram_id=%s session=%s transport=%s",
+                            park_id, driver_id, telegram_id, session_id,
+                            "wazzup" if WAZZUP_ENABLED else "telegram",
+                        )
+                    else:
+                        logger.error(
+                            "Slot notification send failed; automatic retry is suppressed to avoid duplicate messages: park=%s driver=%s telegram_id=%s session=%s transport=%s",
+                            park_id, driver_id, telegram_id, session_id,
+                            "wazzup" if WAZZUP_ENABLED else "telegram",
+                        )
+                except Exception:
+                    logger.exception(
+                        "Slot notification processing failed: park=%s driver=%s telegram_id=%s session=%s",
                         park_id, driver_id, telegram_id, session_id,
                     )
-                else:
-                    logger.warning(
-                        "Slot notification send failed and will not be retried to prevent duplicates: "
-                        "park=%s driver=%s telegram_id=%s session=%s",
-                        park_id, driver_id, telegram_id, session_id,
-                    )
+                    updated_state["last_notification_result"] = "exception"
+                    all_states[state_key] = updated_state
+                    _save_slot_notification_states(all_states)
             else:
                 result = "disabled" if not enabled else "already_attempted"
+                logger.warning(
+                    "Slot notification not sent: park=%s driver=%s reason=%s session=%s",
+                    park_id, driver_id, result, session_id,
+                )
                 updated_state = complete_slot_state(updated_state, now, result)
                 all_states[state_key] = updated_state
                 _save_slot_notification_states(all_states)
@@ -11627,6 +11677,11 @@ async def _sync_one_registered_courier(job: dict[str, Any]) -> dict[str, Any]:
     driver = cached_profile.get("data") if isinstance(cached_profile, dict) else None
     if isinstance(driver, dict):
         await _process_courier_slot_status(job, driver)
+    else:
+        logger.warning(
+            "Slot monitor skipped: fresh Fleet profile missing after sync: park=%s driver=%s telegram_id=%s cache_key=%s",
+            job.get("park_id"), job.get("driver_id"), job.get("telegram_id"), cache_key,
+        )
     return result
 
 
