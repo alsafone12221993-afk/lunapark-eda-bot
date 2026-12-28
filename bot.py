@@ -6336,7 +6336,10 @@ def _demand_order_timestamp(order: dict[str, Any]) -> datetime | None:
 
 
 def _demand_order_city(order: dict[str, Any], city_by_driver: dict[str, str]) -> str:
-    """Assign order income to the courier profile's canonical city group."""
+    """Use the actual city recorded on the completed order before profile fallback."""
+    order_city = infer_order_city(order)
+    if order_city:
+        return order_city
     return resolve_profile_city_for_order(order, city_by_driver)
 
 
@@ -6535,6 +6538,12 @@ async def collect_city_hourly_income_snapshot(
                         "driver_id": driver_id,
                     }
                     if driver_id:
+                        # If the completed order identifies a different city than the
+                        # static courier profile, use the order city for this monitor.
+                        previous_city = city_by_driver.get(driver_id, "")
+                        if previous_city and previous_city != city:
+                            city_profiles.get(previous_city, {}).pop(f"{park_id}:{driver_id}", None)
+                        city_by_driver[driver_id] = city
                         city_profiles[city].setdefault(
                             f"{park_id}:{driver_id}",
                             {"park": park, "driver_id": driver_id},
