@@ -133,7 +133,7 @@ def infer_order_city(order: dict) -> str:
 
         # Yandex addresses commonly look like:
         # "Российская Федерация, Великий Новгород, Россия, ..."
-        parts = [re.sub(r"\\s+", " ", part).strip(" .") for part in raw_address.split(",")]
+        parts = [re.sub(r"\s+", " ", part).strip(" .") for part in raw_address.split(",")]
         for part in parts:
             normalized = part.casefold().replace("ё", "е")
             if not part or normalized in ignored:
