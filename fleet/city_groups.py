@@ -104,11 +104,13 @@ def infer_order_city(order: dict) -> str:
     if not isinstance(profile, dict):
         profile = {}
 
+    # Prefer fields belonging to this specific order; the profile city can be stale
+    # or empty when a courier works outside the city saved in Yandex Pro.
     for raw in (
         order.get("eats_courier_city"),
-        profile.get("eats_courier_city"),
-        profile.get("city"),
         order.get("city"),
+        order.get("city_name"),
+        profile.get("eats_courier_city"),
     ):
         city = normalize_demand_city_key(str(raw or ""))
         if city:
@@ -118,7 +120,7 @@ def infer_order_city(order: dict) -> str:
         "россия", "российская федерация", "russia", "г", "город",
         "санкт-петербург", "москва",
     }
-    for field in ("address_from", "address_to"):
+    for field in ("address_to", "address_from"):
         address = order.get(field)
         if isinstance(address, dict):
             address = address.get("address") or address.get("full_address") or ""
@@ -143,4 +145,6 @@ def infer_order_city(order: dict) -> str:
             candidate = normalize_demand_city_key(part)
             if candidate and candidate.casefold() not in ignored and len(candidate) > 2:
                 return candidate
-    return ""
+
+    # Last resort only: use the profile city if the order itself has no location.
+    return normalize_demand_city_key(str(profile.get("city") or ""))
