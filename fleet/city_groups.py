@@ -95,3 +95,52 @@ def resolve_profile_city_for_order(
         return roster_city
 
     return normalize_demand_city_key(str(profile.get("city") or ""))
+
+
+
+def infer_order_city(order: dict) -> str:
+    """Infer courier work city from Fleet courier-city fields, then order addresses."""
+    profile = order.get("driver_profile") or order.get("driver") or {}
+    if not isinstance(profile, dict):
+        profile = {}
+
+    for raw in (
+        order.get("eats_courier_city"),
+        profile.get("eats_courier_city"),
+        profile.get("city"),
+        order.get("city"),
+    ):
+        city = normalize_demand_city_key(str(raw or ""))
+        if city:
+            return city
+
+    ignored = {
+        "россия", "российская федерация", "russia", "г", "город",
+        "санкт-петербург", "москва",
+    }
+    for field in ("address_from", "address_to"):
+        address = order.get(field)
+        if isinstance(address, dict):
+            address = address.get("address") or address.get("full_address") or ""
+        raw_address = str(address or "").strip()
+        if not raw_address:
+            continue
+
+        # Known metropolitan aliases can be recognized in the full address.
+        city = normalize_demand_city_key(raw_address)
+        if city in {"Москва", "Московская область", "Санкт-Петербург"}:
+            return city
+
+        # Yandex addresses commonly look like:
+        # "Российская Федерация, Великий Новгород, Россия, ..."
+        parts = [re.sub(r"\\s+", " ", part).strip(" .") for part in raw_address.split(",")]
+        for part in parts:
+            normalized = part.casefold().replace("ё", "е")
+            if not part or normalized in ignored:
+                continue
+            if normalized.startswith(("российская федерация", "россия", "russian federation")):
+                continue
+            candidate = normalize_demand_city_key(part)
+            if candidate and candidate.casefold() not in ignored and len(candidate) > 2:
+                return candidate
+    return ""
