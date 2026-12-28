@@ -125,6 +125,8 @@ if SUPERADMIN_ID and SUPERADMIN_ID.isdigit():
 OPERATOR_CHAT_ID = os.getenv("OPERATOR_CHAT_ID", SUPERADMIN_ID).strip()
 
 DEMAND_RATE_RUB_PER_HOUR = max(1, int(os.getenv("DEMAND_RATE_RUB_PER_HOUR", "550")))
+# Ignore hourly rates based on tiny/partial supply windows; 5 minutes is the minimum denominator.
+DEMAND_MIN_SUPPLY_SECONDS = 300
 
 AUTH_MAX_ATTEMPTS = 3
 AUTH_WINDOW_SEC = 600
@@ -6724,6 +6726,7 @@ async def collect_city_hourly_income_snapshot(
 
         supply_hours = supply_seconds / 3600.0
         income = float(bucket.get("income") or 0)
+        bucket["supply_seconds"] = supply_seconds
         bucket["supply_hours"] = round(supply_hours, 4)
         bucket["couriers_on_line"] = couriers_on_line
         bucket["supply_profiles_checked"] = len(profiles)
@@ -6731,9 +6734,18 @@ async def collect_city_hourly_income_snapshot(
         bucket["supply_data_complete"] = bool(
             profile_cache_complete and profiles and supply_errors == 0
         )
+        enough_supply_time = supply_seconds >= DEMAND_MIN_SUPPLY_SECONDS
         bucket["income_per_line_hour"] = (
             round(income / supply_hours, 2)
-            if bucket["supply_data_complete"] and supply_hours > 0 else None
+            if bucket["supply_data_complete"] and enough_supply_time and supply_hours > 0 else None
+        )
+        logger.info(
+            "City hourly rate validation: city=%s hour=%s income_rub=%.2f "
+            "supply_seconds=%s supply_hours=%.4f minimum_seconds=%s "
+            "profiles=%s failed=%s complete=%s rate_rub_hour=%s",
+            city, rate_hour_key, income, supply_seconds, supply_hours,
+            DEMAND_MIN_SUPPLY_SECONDS, len(profiles), supply_errors,
+            bucket["supply_data_complete"], bucket["income_per_line_hour"],
         )
 
     # Ensure every city is shown against every requested hour, including zero-order hours.
@@ -6858,8 +6870,14 @@ def build_city_hourly_income_report(
                 )
             elif key == rate_hour_key and orders:
                 lines.append(
-                    "      Средний доход ₽/час: не рассчитан — нет полного набора данных "
-                    "о времени курьеров на линии."
+                    (
+                        "      Средний доход ₽/час: не рассчитан — суммарное время на линии "
+                        "меньше 5 минут."
+                        if int(bucket.get("supply_seconds") or 0) < DEMAND_MIN_SUPPLY_SECONDS
+                        and bucket.get("supply_data_complete")
+                        else "      Средний доход ₽/час: не рассчитан — нет полного набора данных "
+                        "о времени курьеров на линии."
+                    )
                 )
             if orders and float(bucket.get("transaction_coverage_pct") or 0) < 100:
                 lines.append(
@@ -6922,6 +6940,14 @@ async def notify_admins_about_hourly_income_spikes(
         if rate is None or float(rate) <= DEMAND_RATE_RUB_PER_HOUR:
             continue
         if not bucket.get("supply_data_complete"):
+            continue
+        if int(bucket.get("supply_seconds") or 0) < DEMAND_MIN_SUPPLY_SECONDS:
+            logger.info(
+                "Hourly income alert skipped: insufficient line time city=%s hour=%s "
+                "supply_seconds=%s minimum_seconds=%s",
+                city, target_key, bucket.get("supply_seconds"),
+                DEMAND_MIN_SUPPLY_SECONDS,
+            )
             continue
         if bucket.get("orders") and float(bucket.get("transaction_coverage_pct") or 0) < 80:
             continue
