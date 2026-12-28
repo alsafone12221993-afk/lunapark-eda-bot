@@ -1,6 +1,6 @@
 import unittest
 
-from fleet.city_groups import normalize_demand_city_key, resolve_profile_city_for_order
+from fleet.city_groups import infer_order_city, normalize_demand_city_key, resolve_profile_city_for_order
 
 
 class DemandCityGroupingTests(unittest.TestCase):
@@ -35,6 +35,37 @@ class DemandCityGroupingTests(unittest.TestCase):
     def test_unknown_city_is_empty(self):
         self.assertEqual(normalize_demand_city_key(""), "")
         self.assertEqual(normalize_demand_city_key("—"), "")
+
+
+class OrderCityInferenceTests(unittest.TestCase):
+    def test_prefers_yandex_eats_courier_city(self):
+        self.assertEqual(
+            infer_order_city({
+                "eats_courier_city": "Великий Новгород",
+                "address_from": {"address": "Российская Федерация, Санкт-Петербург, ..."},
+            }),
+            "Великий Новгород",
+        )
+
+    def test_infers_city_from_yandex_order_address(self):
+        self.assertEqual(
+            infer_order_city({
+                "address_from": {
+                    "address": "Российская Федерация, Великий Новгород, Россия, Великий Новгород, Чудинцева улица"
+                }
+            }),
+            "Великий Новгород",
+        )
+
+    def test_infers_saint_petersburg_from_full_address(self):
+        self.assertEqual(
+            infer_order_city({
+                "address_from": {
+                    "address": "Российская Федерация, Санкт-Петербург, Россия, Санкт-Петербург, набережная Чёрной речки"
+                }
+            }),
+            "Санкт-Петербург",
+        )
 
 
 class DemandIncomeCitySourceTests(unittest.TestCase):
