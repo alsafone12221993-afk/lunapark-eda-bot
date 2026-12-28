@@ -47,7 +47,7 @@ from fleet.postgres_workers import (
     postgres_cache_worker as run_postgres_cache_worker,
     postgres_connection_worker as run_postgres_connection_worker,
 )
-from fleet.city_groups import normalize_demand_city_key, resolve_profile_city_for_order
+from fleet.city_groups import infer_order_city, normalize_demand_city_key, resolve_profile_city_for_order
 from fleet.recommendations import build_city_shift_recommendations
 from fleet.slot_notifications import (
     DEFAULT_SLOT_NOTIFICATIONS_ENABLED,
@@ -11094,19 +11094,100 @@ async def handle_miniapp_settings(request: web.Request) -> web.Response:
 
 async def handle_miniapp_recommendation(request: web.Request) -> web.Response:
     try:
-        _chat_id, _telegram_user, _user_record, driver, _park, _session, _payload = await _miniapp_context(request)
+        _chat_id, _telegram_user, _user_record, driver, park, session, _payload = await _miniapp_context(request)
         city = normalize_demand_city_key(str(driver.get("city") or ""))
+        city_source = "profile" if city else ""
+
+        if not city:
+            driver_id = str(driver.get("id") or "").strip()
+            if driver_id:
+                try:
+                    await _hydrate_courier_cache_from_postgres(park, driver_id)
+                    now_local = datetime.now(MSK_TZ)
+                    current_month_start = now_local.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+                    previous_month_start = (current_month_start - timedelta(days=1)).replace(
+                        day=1, hour=0, minute=0, second=0, microsecond=0
+                    )
+                    next_month_start = (current_month_start + timedelta(days=32)).replace(
+                        day=1, hour=0, minute=0, second=0, microsecond=0
+                    )
+                    now_utc = datetime.now(timezone.utc)
+                    recent_orders = []
+                    for month_start, month_end in (
+                        (previous_month_start, current_month_start),
+                        (current_month_start, next_month_start),
+                    ):
+                        month_orders = await _get_cached_driver_month_orders(
+                            session, park, driver_id, month_start, month_end, now_utc,
+                            force_refresh=False,
+                        )
+                        recent_orders.extend(month_orders)
+
+                    cutoff = now_utc - timedelta(days=30)
+                    city_counts: dict[str, int] = defaultdict(int)
+                    city_latest: dict[str, datetime] = {}
+                    for order in recent_orders:
+                        if not isinstance(order, dict) or not _is_completed_order_status(
+                            str(order.get("status") or "")
+                        ):
+                            continue
+                        completed_at = _parse_order_dt(order)
+                        if completed_at is None or completed_at.astimezone(timezone.utc) < cutoff:
+                            continue
+                        order_city = infer_order_city(order)
+                        if not order_city:
+                            continue
+                        city_counts[order_city] += 1
+                        if order_city not in city_latest or completed_at > city_latest[order_city]:
+                            city_latest[order_city] = completed_at
+
+                    if city_counts:
+                        ranked = sorted(
+                            city_counts,
+                            key=lambda item: (city_counts[item], city_latest.get(item, datetime.min.replace(tzinfo=timezone.utc))),
+                            reverse=True,
+                        )
+                        city = ranked[0]
+                        city_source = "orders_majority" if city_counts[city] / sum(city_counts.values()) >= 0.6 else "orders_latest"
+                        logger.info(
+                            "Mini App recommendation: city inferred from orders driver=%s city=%s source=%s counts=%s",
+                            driver_id, city, city_source, dict(city_counts),
+                        )
+                    else:
+                        logger.info(
+                            "Mini App recommendation: city unavailable in profile and recent orders driver=%s",
+                            driver_id,
+                        )
+                except Exception as city_exc:
+                    logger.warning(
+                        "Mini App recommendation: order-based city detection failed driver=%s error=%s",
+                        driver_id, type(city_exc).__name__,
+                    )
+
         if not city:
             recommendation = {
                 "available": False,
                 "city": "",
-                "message": "Не удалось определить город по профилю Яндекс Про. Проверь город в профиле или обратись в поддержку.",
+                "message": (
+                    "Не удалось определить город по профилю или выполненным заказам за последние 30 дней. "
+                    "Проверь город в Яндекс Про или обратись в поддержку."
+                ),
             }
         else:
             history = _read_json(CITY_RECOMMENDATION_HISTORY_FILE, {})
             observations = history.get("observations") if isinstance(history, dict) else {}
             rows = list(observations.values()) if isinstance(observations, dict) else []
             recommendation = build_city_shift_recommendations(city, rows)
+            recommendation["city_source"] = city_source
+            if city_source == "orders_latest":
+                recommendation["city_notice"] = (
+                    "В профиле город не указан. Выбрали город последнего выполненного заказа, "
+                    "поскольку за месяц курьер работал в нескольких городах."
+                )
+            elif city_source == "orders_majority":
+                recommendation["city_notice"] = (
+                    "Город определён по большинству выполненных заказов за последние 30 дней."
+                )
         return web.json_response(
             {"ok": True, "recommendation": recommendation},
             headers={"Cache-Control": "no-store"},
