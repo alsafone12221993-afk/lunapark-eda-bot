@@ -587,7 +587,9 @@
     const rec = state.recommendation || {};
     if (!rec.available) {
       return topbar + '<h1 class="view-title">Когда лучше выйти на линию</h1>' +
+        (rec.city ? '<div class="recommendation-intro"><div class="recommendation-city">📍 ' + escapeHtml(rec.city) + '</div></div>' : '') +
         '<div class="empty-state">' + escapeHtml(rec.message || "Истории пока недостаточно для рекомендации.") +
+        (rec.city_notice ? '<div class="info-note">' + escapeHtml(rec.city_notice) + '</div>' : '') +
         '<div class="info-note">Бот собирает фактические показатели дохода на час линии по твоему городу. Для надёжного результата нужны повторяющиеся наблюдения за несколько недель.</div>' +
         '<button class="primary-button" data-action="load-recommendation">Обновить рекомендацию</button></div>';
     }
@@ -601,6 +603,7 @@
     }).join("");
     return topbar + '<h1 class="view-title">Когда лучше выйти на линию</h1>' +
       '<div class="recommendation-intro"><div class="recommendation-city">📍 ' + escapeHtml(rec.city) + '</div>' +
+      (rec.city_notice ? '<div class="info-note">' + escapeHtml(rec.city_notice) + '</div>' : '') +
       '<div class="recommendation-date">' + escapeHtml(rec.weekday) + ', ' + escapeHtml(rec.target_date_label) + ' · смена ' +
       escapeHtml(number(rec.shift_hours)) + ' часа</div></div>' +
       '<div class="recommendation-list">' + options + '</div>' +
