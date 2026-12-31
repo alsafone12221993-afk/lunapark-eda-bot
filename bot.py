@@ -4688,9 +4688,25 @@ async def _get_driver_orders_stats(
                         monthly_agg[month_key]["km_missing"] = max(0, monthly_agg[month_key]["km_missing"] - 1)
                         monthly_agg[month_key]["km_est"] += 1
 
+        # Fleet-confirmed supply time for matching day / rolling 7d / rolling 30d windows.
+        supply_hours_by_period: dict[str, float | None] = {"day": None, "week": None, "month": None}
+        supply_results = await asyncio.gather(
+            _fetch_driver_supply_hours(session, park, driver_id, day_start, now),
+            _fetch_driver_supply_hours(session, park, driver_id, week_ago, now),
+            _fetch_driver_supply_hours(session, park, driver_id, month_ago, now),
+            return_exceptions=True,
+        )
+        for period_key, supply_result in zip(("day", "week", "month"), supply_results):
+            if isinstance(supply_result, BaseException):
+                logger.warning("Driver supply-hours unavailable driver=%s period=%s error=%s", driver_id, period_key, type(supply_result).__name__)
+                continue
+            seconds = max(0, int(supply_result.get("supply_duration_seconds") or 0))
+            supply_hours_by_period[period_key] = round(seconds / 3600.0, 4) if seconds > 0 else None
+
         for key in agg:
             agg[key]["earned"] = round(agg[key]["earned"], 2)
             agg[key]["km"] = round(agg[key]["km"], 1)
+            agg[key]["line_hours"] = supply_hours_by_period.get(key)
 
         for month_item in monthly_agg.values():
             month_item["order_amount"] = round(month_item["order_amount"], 2)
@@ -7728,7 +7744,9 @@ async def _get_driver_income_refresh(
     category_groups = await _get_transaction_category_groups(session, park)
 
     previous_week_start = week_start - timedelta(days=7)
-    totals = {key: Decimal("0") for key in ("today", "week", "prev_week", "month")}
+    totals = {key: Decimal("0") for key in ("today", "week", "prev_week", "month", "last_7_days", "last_30_days")}
+    rolling_7d_start = now - timedelta(days=7)
+    rolling_30d_start = now - timedelta(days=30)
     weekday_sums: dict[int, Decimal] = defaultdict(Decimal)
     active_days: set[str] = set()
     categories: dict[str, Decimal] = defaultdict(Decimal)
@@ -7760,6 +7778,10 @@ async def _get_driver_income_refresh(
         used += 1
         if dt >= month_start:
             totals["month"] += amount
+        if dt >= rolling_7d_start:
+            totals["last_7_days"] += amount
+        if dt >= rolling_30d_start:
+            totals["last_30_days"] += amount
         if dt >= week_start:
             totals["week"] += amount
         elif previous_week_start <= dt < week_start:
@@ -7793,6 +7815,8 @@ async def _get_driver_income_refresh(
         "week": float(_round_money_decimal(totals["week"])),
         "prev_week": float(_round_money_decimal(totals["prev_week"])),
         "month": float(_round_money_decimal(totals["month"])),
+        "last_7_days": float(_round_money_decimal(totals["last_7_days"])),
+        "last_30_days": float(_round_money_decimal(totals["last_30_days"])),
         "monthly_totals": {key: float(_round_money_decimal(value)) for key, value in monthly_totals.items()},
         "history_days": 60,
         "tx_count": used,
@@ -10952,6 +10976,7 @@ async def handle_miniapp_stats(request: web.Request) -> web.Response:
                 "km": round(_safe_float(item.get("km")), 1) if stats.get("ok") else None,
                 "km_missing": int(item.get("km_missing") or 0) if stats.get("ok") else None,
                 "km_est": int(item.get("km_est") or 0) if stats.get("ok") else None,
+                "line_hours": round(_safe_float(item.get("line_hours")), 4) if stats.get("ok") and item.get("line_hours") is not None else None,
             }
 
         latest_user_record = get_user_record(chat_id)
@@ -10982,6 +11007,8 @@ async def handle_miniapp_stats(request: web.Request) -> web.Response:
                 "week": round(_safe_float(income.get("week")), 2) if income else None,
                 "prev_week": round(_safe_float(income.get("prev_week")), 2) if income else None,
                 "month": round(_safe_float(income.get("month")), 2) if income else None,
+                "last_7_days": round(_safe_float(income.get("last_7_days")), 2) if income else None,
+                "last_30_days": round(_safe_float(income.get("last_30_days")), 2) if income else None,
                 "stale": bool(income.get("stale")),
             },
             "stats": {
