@@ -2362,7 +2362,7 @@ def _courier_link_request_status_text(request: dict[str, Any] | None) -> str:
     if status == "pending":
         return (
             "⏳ Заявка на привязку — на проверке\n\n"
-            f"Профиль курьера: {html.escape(str(request.get('driver_name') or 'найден')[:120])}\n"
+            f"Профиль курьера: {str(request.get('driver_name') or 'найден')[:120]}\n"
             f"Заявка отправлена: {created_label} МСК\n\n"
             "Администратор проверит соответствие профиля и Telegram. Повторно отправлять номер не нужно."
         )
@@ -8863,7 +8863,6 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
             chat_id,
             _courier_link_request_status_text(_get_latest_courier_link_request(chat_id)),
             reply_markup=_reply_kb([["📋 Статус заявки"], ["❓ Помощь"], ["⬅️ В начало"]]),
-            parse_mode="HTML",
         )
         return
 
