@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import html
 from email.utils import parsedate_to_datetime
 import hmac
 import json
@@ -449,6 +450,8 @@ DEMAND_HOURLY_ALERTS_FILE = _data_file("demand_hourly_alerts.json")
 CITY_RECOMMENDATION_HISTORY_FILE = _data_file("city_hourly_recommendations.json")
 AUTH_GUARD_FILE = _data_file("auth_guard.json")
 PHONE_OWNERS_FILE = _data_file("phone_owners.json")
+COURIER_LINK_REQUESTS_FILE = _data_file("courier_link_requests.json")
+_COURIER_LINK_REQUESTS_LOCK = asyncio.Lock()
 BOT_ACTIVITY_FILE = _data_file("bot_user_activity.json")
 BROADCAST_HISTORY_FILE = _data_file("broadcast_history.json")
 
@@ -2286,6 +2289,129 @@ def bind_phone_to_owner(norm_phone: str, chat_id: int | str) -> None:
         "bound_at": datetime.now(timezone.utc).isoformat(),
     }
     _write_json(PHONE_OWNERS_FILE, owners)
+
+
+async def _create_courier_link_request(
+    chat_id: int | str,
+    phone: str,
+    profile: dict[str, Any],
+    tg_username: str = "",
+) -> dict[str, Any]:
+    """Create an admin-reviewed Telegram-to-Fleet profile link request."""
+    async with _COURIER_LINK_REQUESTS_LOCK:
+        rows = _read_json(COURIER_LINK_REQUESTS_FILE, [])
+        if not isinstance(rows, list):
+            rows = []
+        existing = next(
+            (
+                row for row in rows
+                if isinstance(row, dict)
+                and row.get("status") == "pending"
+                and str(row.get("telegram_id") or "") == str(chat_id)
+            ),
+            None,
+        )
+        if existing:
+            return dict(existing, _created_now=False)
+        item = {
+            "id": uuid.uuid4().hex[:12],
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "telegram_id": str(chat_id),
+            "telegram_username": str(tg_username or "")[:64],
+            "phone": normalize_phone(phone),
+            "park_id": str(profile.get("park_id") or ""),
+            "driver_id": str(profile.get("id") or ""),
+            "driver_name": str(profile.get("full_name") or "Курьер")[:120],
+            "city": str(profile.get("city") or "")[:100],
+            "park_name": str(profile.get("park_name") or "")[:100],
+            "status": "pending",
+        }
+        rows.append(item)
+        _write_json(COURIER_LINK_REQUESTS_FILE, rows[-1000:])
+        return dict(item, _created_now=True)
+
+
+def _get_courier_link_requests() -> list[dict[str, Any]]:
+    rows = _read_json(COURIER_LINK_REQUESTS_FILE, [])
+    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+
+def _get_latest_courier_link_request(chat_id: int | str) -> dict[str, Any] | None:
+    target = str(chat_id)
+    rows = [
+        row for row in _get_courier_link_requests()
+        if str(row.get("telegram_id") or "") == target
+    ]
+    if not rows:
+        return None
+    return max(rows, key=lambda row: str(row.get("created_at") or ""))
+
+
+def _courier_link_request_status_text(request: dict[str, Any] | None) -> str:
+    if not request:
+        return (
+            "📋 У тебя пока нет заявок на привязку.\n\n"
+            "Для проверки рабочего номера нажми «✅ Уже курьер» и отправь номер из Яндекс Про."
+        )
+    status = str(request.get("status") or "").lower()
+    created_at = str(request.get("created_at") or "")
+    try:
+        created_label = datetime.fromisoformat(created_at.replace("Z", "+00:00")).astimezone(MSK_TZ).strftime("%d.%m.%Y в %H:%M")
+    except (TypeError, ValueError):
+        created_label = "неизвестно"
+    if status == "pending":
+        return (
+            "⏳ Заявка на привязку — на проверке\n\n"
+            f"Профиль курьера: {str(request.get('driver_name') or 'найден')[:120]}\n"
+            f"Заявка отправлена: {created_label} МСК\n\n"
+            "Администратор проверит соответствие профиля и Telegram. Повторно отправлять номер не нужно."
+        )
+    if status == "approved":
+        return (
+            "✅ Заявка подтверждена\n\n"
+            "Твой Telegram привязан к профилю курьера. Нажми «✅ Уже курьер», чтобы открыть личный кабинет."
+        )
+    if status == "rejected":
+        return (
+            "❌ Заявка отклонена\n\n"
+            "Привязка не изменена. Напиши в поддержку ЛУНАПАРКА, чтобы уточнить причину."
+        )
+    return "📋 Статус заявки пока не определён. Напиши в поддержку ЛУНАПАРКА."
+
+
+def _decide_courier_link_request(
+    request_id: str,
+    admin_id: int | str,
+    approve: bool,
+) -> dict[str, Any] | None:
+    rows = _get_courier_link_requests()
+    for row in rows:
+        if str(row.get("id") or "") != str(request_id) or row.get("status") != "pending":
+            continue
+        if approve:
+            phone = normalize_phone(str(row.get("phone") or ""))
+            chat_id = str(row.get("telegram_id") or "")
+            park_id = str(row.get("park_id") or "")
+            driver_id = str(row.get("driver_id") or "")
+            if not (phone and chat_id.isdigit() and park_id and driver_id):
+                raise ValueError("В заявке не хватает данных для привязки.")
+            # Ownership can only be transferred after this explicit admin approval.
+            bind_phone_to_owner(phone, chat_id)
+            save_user_session(
+                chat_id,
+                phone=phone,
+                park_id=park_id,
+                driver_id=driver_id,
+                city=str(row.get("city") or ""),
+            )
+            row["status"] = "approved"
+        else:
+            row["status"] = "rejected"
+        row["decided_at"] = datetime.now(timezone.utc).isoformat()
+        row["decided_by"] = str(admin_id)
+        _write_json(COURIER_LINK_REQUESTS_FILE, rows[-1000:])
+        return row
+    return None
 
 
 def unbind_phone_owner(norm_phone: str) -> bool:
@@ -4688,9 +4814,25 @@ async def _get_driver_orders_stats(
                         monthly_agg[month_key]["km_missing"] = max(0, monthly_agg[month_key]["km_missing"] - 1)
                         monthly_agg[month_key]["km_est"] += 1
 
+        # Fleet-confirmed supply time for matching day / rolling 7d / rolling 30d windows.
+        supply_hours_by_period: dict[str, float | None] = {"day": None, "week": None, "month": None}
+        supply_results = await asyncio.gather(
+            _fetch_driver_supply_hours(session, park, driver_id, day_start, now),
+            _fetch_driver_supply_hours(session, park, driver_id, week_ago, now),
+            _fetch_driver_supply_hours(session, park, driver_id, month_ago, now),
+            return_exceptions=True,
+        )
+        for period_key, supply_result in zip(("day", "week", "month"), supply_results):
+            if isinstance(supply_result, BaseException):
+                logger.warning("Driver supply-hours unavailable driver=%s period=%s error=%s", driver_id, period_key, type(supply_result).__name__)
+                continue
+            seconds = max(0, int(supply_result.get("supply_duration_seconds") or 0))
+            supply_hours_by_period[period_key] = round(seconds / 3600.0, 4) if seconds > 0 else None
+
         for key in agg:
             agg[key]["earned"] = round(agg[key]["earned"], 2)
             agg[key]["km"] = round(agg[key]["km"], 1)
+            agg[key]["line_hours"] = supply_hours_by_period.get(key)
 
         for month_item in monthly_agg.values():
             month_item["order_amount"] = round(month_item["order_amount"], 2)
@@ -7728,7 +7870,9 @@ async def _get_driver_income_refresh(
     category_groups = await _get_transaction_category_groups(session, park)
 
     previous_week_start = week_start - timedelta(days=7)
-    totals = {key: Decimal("0") for key in ("today", "week", "prev_week", "month")}
+    totals = {key: Decimal("0") for key in ("today", "week", "prev_week", "month", "last_7_days", "last_30_days")}
+    rolling_7d_start = now - timedelta(days=7)
+    rolling_30d_start = now - timedelta(days=30)
     weekday_sums: dict[int, Decimal] = defaultdict(Decimal)
     active_days: set[str] = set()
     categories: dict[str, Decimal] = defaultdict(Decimal)
@@ -7760,6 +7904,10 @@ async def _get_driver_income_refresh(
         used += 1
         if dt >= month_start:
             totals["month"] += amount
+        if dt >= rolling_7d_start:
+            totals["last_7_days"] += amount
+        if dt >= rolling_30d_start:
+            totals["last_30_days"] += amount
         if dt >= week_start:
             totals["week"] += amount
         elif previous_week_start <= dt < week_start:
@@ -7793,6 +7941,8 @@ async def _get_driver_income_refresh(
         "week": float(_round_money_decimal(totals["week"])),
         "prev_week": float(_round_money_decimal(totals["prev_week"])),
         "month": float(_round_money_decimal(totals["month"])),
+        "last_7_days": float(_round_money_decimal(totals["last_7_days"])),
+        "last_30_days": float(_round_money_decimal(totals["last_30_days"])),
         "monthly_totals": {key: float(_round_money_decimal(value)) for key, value in monthly_totals.items()},
         "history_days": 60,
         "tx_count": used,
@@ -8166,7 +8316,8 @@ async def lookup_and_route_phone(
     is_adm = is_admin_user(chat_id, chat_id)
 
     bound_owner = get_phone_bound_owner(norm_p)
-    if bound_owner and str(bound_owner) != str(chat_id) and not is_adm:
+    manual_link_request = bool(not used_contact_button and not is_adm)
+    if bound_owner and str(bound_owner) != str(chat_id) and not is_adm and not manual_link_request:
         await record_auth_attempt(
             chat_id,
             success=False,
@@ -8179,23 +8330,6 @@ async def lookup_and_route_phone(
             "🔒 Этот номер уже привязан к другому Telegram-аккаунту.\n"
             "Доступ к данным профиля запрещён в целях безопасности. Если ты сменил аккаунт — напиши в «❓ Помощь».",
             reply_markup=kb_start_menu(is_admin=False),
-        )
-        return
-
-    if not bound_owner and not used_contact_button and not is_adm:
-        await record_auth_attempt(
-            chat_id,
-            success=False,
-            reason="ручной ввод непривязанного номера без кнопки контакта",
-            tg_username=tg_username,
-            tried_phone=norm_p,
-        )
-        set_user_state(chat_id, "courier_auth_phone", {})
-        await tg_send_text(
-            chat_id,
-            "🛡 Для защиты аккаунта от чужого доступа первый вход выполняется только через кнопку "
-            "«📱 Отправить номер профиля» (Telegram подтвердит, что номер принадлежит именно тебе).",
-            reply_markup=kb_courier_phone_auth(),
         )
         return
 
@@ -8229,6 +8363,67 @@ async def lookup_and_route_phone(
             "Этот номер не зарегистрирован в парке.\n\n"
             "Если хочешь стать частью команды — нажми «🚀 Подключиться», оформим всё за пару минут!",
             reply_markup=kb_not_found_connect(),
+        )
+        return
+
+    if manual_link_request:
+        if len(profiles) != 1:
+            await record_auth_attempt(
+                chat_id,
+                success=False,
+                reason="по номеру найдено несколько профилей; требуется ручная проверка",
+                tg_username=tg_username,
+                tried_phone=norm_p,
+            )
+            await tg_send_text(
+                chat_id,
+                "Нашёл несколько профилей с этим номером. Чтобы не привязать чужой профиль, напиши в поддержку ЛУНАПАРКА — администратор проверит данные вручную.",
+                reply_markup=kb_start_menu(is_admin=False),
+            )
+            return
+
+        chosen = profiles[0]
+        request_item = await _create_courier_link_request(chat_id, norm_p, chosen, tg_username)
+        await record_auth_attempt(
+            chat_id,
+            success=False,
+            reason="ожидает ручного подтверждения администратором",
+            tg_username=tg_username,
+            tried_phone=norm_p,
+        )
+        if request_item.get("_created_now"):
+            admin_ids = load_admin_config().get("admins", [])
+            username_label = f"@{tg_username}" if tg_username else "не указан"
+            admin_notice = (
+                "🔔 <b>Новая заявка на привязку Telegram</b>\n\n"
+                f"👤 Курьер: {html.escape(str(request_item.get('driver_name') or '—'))}\n"
+                f"📱 Рабочий номер: {html.escape(str(request_item.get('phone') or '—'))}\n"
+                f"🆔 Telegram ID: <code>{html.escape(str(chat_id))}</code>\n"
+                f"🔗 Username: {html.escape(username_label)}\n"
+                f"🏙 Город: {html.escape(str(request_item.get('city') or '—'))}\n"
+                f"🚘 Парк: {html.escape(str(request_item.get('park_name') or '—'))}\n"
+                f"🪪 Fleet ID: {html.escape(str(request_item.get('driver_id') or '—'))}\n\n"
+                "Открой Mini App → Админка → «Привязки курьеров», чтобы проверить заявку."
+            )
+            for admin_id in admin_ids:
+                if str(admin_id).isdigit():
+                    try:
+                        await tg_send_text(admin_id, admin_notice, parse_mode="HTML", telegram_only=True)
+                    except Exception:
+                        logger.exception(
+                            "Не удалось уведомить администратора о заявке: admin_id=%s request_id=%s",
+                            admin_id, request_item.get("id"),
+                        )
+        await tg_send_text(
+            chat_id,
+            "🔐 Профиль найден. Заявка на привязку Telegram отправлена администраторам ЛУНАПАРКА.\n\n"
+            "⏳ Статус: на проверке. Доступ к кабинету откроется после подтверждения.\n"
+            "Проверить статус можно кнопкой «📋 Статус заявки».",
+            reply_markup=_reply_kb([["📋 Статус заявки"], ["❓ Помощь"], ["⬅️ В начало"]]),
+        )
+        logger.info(
+            "Courier link approval requested: request_id=%s telegram_id=%s driver_id=%s new=%s",
+            request_item.get("id"), chat_id, chosen.get("id"), bool(request_item.get("_created_now")),
         )
         return
 
@@ -8587,7 +8782,7 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
             # active courier conversation; they belong to this bot's own menu.
             "подключиться", "подключиться к парку", "регистрация", "стать курьером",
             "уже курьер", "уже курьер парка", "кабинет", "мой кабинет",
-            "сменить номер", "изменить номер аккаунта",
+            "сменить номер", "изменить номер аккаунта", "статус заявки", "проверить заявку", "заявка на привязку",
             "моя статистика", "статистика", "доход в парке", "мой доход", "доход",
             "корректировки", "бонус", "цель", "обучение", "группа обучения",
             "чат курьеров", "чат", "термокороб", "реферальный бонус", "реферал", "помощь", "начало работы",
@@ -8662,6 +8857,14 @@ async def handle_telegram_update(update: dict[str, Any]) -> None:
     state = get_user_state(chat_id)
     step = state.get("step")
     data = state.get("data") or {}
+
+    if norm_cmd in ("статус заявки", "проверить заявку", "заявка на привязку") and not is_adm:
+        await tg_send_text(
+            chat_id,
+            _courier_link_request_status_text(_get_latest_courier_link_request(chat_id)),
+            reply_markup=_reply_kb([["📋 Статус заявки"], ["❓ Помощь"], ["⬅️ В начало"]]),
+        )
+        return
 
     if step == "admin_waiting_period" and is_adm:
         clear_user_state(chat_id)
@@ -10608,6 +10811,50 @@ async def handle_adminapp_dashboard(request: web.Request) -> web.Response:
                 headers={"Cache-Control": "no-store"},
             )
 
+        if action == "courier_link_requests":
+            rows = sorted(
+                _get_courier_link_requests(),
+                key=lambda row: str(row.get("created_at") or ""),
+                reverse=True,
+            )
+            return web.json_response(
+                {"ok": True, "requests": rows[:200]},
+                headers={"Cache-Control": "no-store"},
+            )
+
+        if action in {"courier_link_approve", "courier_link_reject"}:
+            request_id = str(payload.get("request_id") or "").strip()
+            if not request_id:
+                raise MiniAppRequestError(400, "invalid_request", "Не указан номер заявки.")
+            try:
+                decided = _decide_courier_link_request(
+                    request_id, admin_id, action == "courier_link_approve"
+                )
+            except ValueError as exc:
+                raise MiniAppRequestError(400, "invalid_request", str(exc))
+            if not decided:
+                raise MiniAppRequestError(404, "request_not_found", "Заявка не найдена или уже обработана.")
+            if action == "courier_link_approve":
+                await tg_send_text(
+                    decided["telegram_id"],
+                    "✅ <b>Администратор подтвердил привязку!</b>\n\n"
+                    "Теперь Telegram связан с профилем курьера. Нажми «✅ Уже курьер», чтобы открыть кабинет.",
+                    reply_markup=kb_start_menu(is_admin=False),
+                    parse_mode="HTML",
+                    telegram_only=True,
+                )
+            else:
+                await tg_send_text(
+                    decided["telegram_id"],
+                    "Заявка на привязку не подтверждена. Напиши в поддержку ЛУНАПАРКА для уточнения.",
+                    reply_markup=kb_start_menu(is_admin=False),
+                    telegram_only=True,
+                )
+            return web.json_response(
+                {"ok": True, "request": decided},
+                headers={"Cache-Control": "no-store"},
+            )
+
         if action == "users":
             rows = _user_activity_rows()
             users = []
@@ -10952,6 +11199,7 @@ async def handle_miniapp_stats(request: web.Request) -> web.Response:
                 "km": round(_safe_float(item.get("km")), 1) if stats.get("ok") else None,
                 "km_missing": int(item.get("km_missing") or 0) if stats.get("ok") else None,
                 "km_est": int(item.get("km_est") or 0) if stats.get("ok") else None,
+                "line_hours": round(_safe_float(item.get("line_hours")), 4) if stats.get("ok") and item.get("line_hours") is not None else None,
             }
 
         latest_user_record = get_user_record(chat_id)
@@ -10982,6 +11230,8 @@ async def handle_miniapp_stats(request: web.Request) -> web.Response:
                 "week": round(_safe_float(income.get("week")), 2) if income else None,
                 "prev_week": round(_safe_float(income.get("prev_week")), 2) if income else None,
                 "month": round(_safe_float(income.get("month")), 2) if income else None,
+                "last_7_days": round(_safe_float(income.get("last_7_days")), 2) if income else None,
+                "last_30_days": round(_safe_float(income.get("last_30_days")), 2) if income else None,
                 "stale": bool(income.get("stale")),
             },
             "stats": {
