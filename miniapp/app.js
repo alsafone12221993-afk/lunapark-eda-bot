@@ -113,6 +113,15 @@
     return new Intl.NumberFormat("ru-RU", { maximumFractionDigits: digits === undefined ? 0 : digits }).format(Number(value));
   }
 
+  function incomePerHour(period) {
+    const item = period || {};
+    const earned = Number(item.net_income);
+    const hours = Number(item.line_hours);
+    if (item.net_income === null || item.net_income === undefined || !Number.isFinite(earned)) return { value: "—", note: "нет данных о чистом доходе" };
+    if (item.line_hours === null || item.line_hours === undefined || !Number.isFinite(hours) || hours <= 0) return { value: "—", note: "нет подтверждённого времени на линии" };
+    return { value: number(earned / hours, 2) + " ₽/ч", note: "чистый доход ÷ время на линии" };
+  }
+
   function initials(name) {
     const parts = String(name || "К").trim().split(/\s+/).filter(Boolean);
     return parts.length > 1 ? (parts[1][0] || parts[0][0]).toUpperCase() : (parts[0][0] || "К").toUpperCase();
@@ -450,6 +459,10 @@
     const periods = stats.periods || {};
     const today = periods.day || {};
     const p = periods[state.period] || {};
+    const income = d.income || {};
+    const todayHourly = incomePerHour(Object.assign({}, today, { net_income: income.today }));
+    const selectedNetIncome = state.period === "week" ? income.last_7_days : income.last_30_days;
+    const periodHourly = incomePerHour(Object.assign({}, p, { net_income: selectedNetIncome }));
     const labels = { week: "7 дней", month: "30 дней" };
     const kmNote = !stats.ok ? "Статистика временно недоступна. Обнови данные чуть позже" :
       (Number(p.km_missing || 0) > 0 ? "Часть заказов пока без данных о расстоянии" :
@@ -463,7 +476,9 @@
       '<div class="stats-row"><div><div class="stats-row-label">Выполнено заказов</div></div><div class="stats-row-value">' + escapeHtml(number(today.orders)) + '</div></div>' +
       '<div class="stats-row"><div><div class="stats-row-label">Сумма выполненных заказов</div></div><div class="stats-row-value">' + escapeHtml(money(today.earned)) + '</div></div>' +
       '<div class="stats-row"><div><div class="stats-row-label">Пройдено / проехано</div></div><div class="stats-row-value">' + escapeHtml(number(today.km, 1)) + ' км</div></div>' +
-      '</section><div class="info-note">Данные за сегодня по времени Москвы.</div></section>' +
+      '<div class="stats-row"><div><div class="stats-row-label">Время на линии</div></div><div class="stats-row-value">' + escapeHtml(today.line_hours ? number(today.line_hours, 2) + " ч" : "—") + '</div></div>' +
+      '<div class="stats-row"><div><div class="stats-row-label">Доход в час</div></div><div class="stats-row-value">' + escapeHtml(todayHourly.value) + '</div></div>' +
+      '</section><div class="info-note">Доход в час = чистый доход по операциям парка ÷ подтверждённое время на линии. Данные за сегодня по времени Москвы.</div></section>' +
       '<div class="section-head"><h2>Заказы за период</h2></div>' +
       '<div class="period-switch">' +
       '<button data-period="week" class="' + (state.period === "week" ? "active" : "") + '">7 дней</button>' +
@@ -472,7 +487,9 @@
       '<div class="stats-row"><div><div class="stats-row-label">Выполнено заказов</div></div><div class="stats-row-value">' + escapeHtml(number(p.orders)) + '</div></div>' +
       '<div class="stats-row"><div><div class="stats-row-label">Заработано по заказам</div></div><div class="stats-row-value">' + escapeHtml(money(earnings)) + '</div></div>' +
       '<div class="stats-row"><div><div class="stats-row-label">Пройдено / проехано</div></div><div class="stats-row-value">' + escapeHtml(number(p.km, 1)) + ' км</div></div>' +
-      '</section><div class="info-note">' + escapeHtml(kmNote) + '. Показатели рассчитаны за период: ' + escapeHtml(labels[state.period]) + '.</div>' +
+      '<div class="stats-row"><div><div class="stats-row-label">Время на линии</div></div><div class="stats-row-value">' + escapeHtml(p.line_hours ? number(p.line_hours, 2) + " ч" : "—") + '</div></div>' +
+      '<div class="stats-row"><div><div class="stats-row-label">Доход в час</div></div><div class="stats-row-value">' + escapeHtml(periodHourly.value) + '</div></div>' +
+      '</section><div class="info-note">' + escapeHtml(kmNote) + '. Доход в час считается по чистым операциям парка и фактическому времени на линии. Показатели рассчитаны за период: ' + escapeHtml(labels[state.period]) + '.</div>' +
       warnings +
       '<section class="section"><div class="section-head"><h2>Доход по операциям</h2></div>' +
       '<div class="metric-grid">' + metric("Сегодня", money((d.income || {}).today), "чистый доход после удержаний, без выводов") +
