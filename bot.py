@@ -2361,19 +2361,19 @@ def _courier_link_request_status_text(request: dict[str, Any] | None) -> str:
         created_label = "неизвестно"
     if status == "pending":
         return (
-            "⏳ <b>Заявка на привязку — на проверке</b>\n\n"
+            "⏳ Заявка на привязку — на проверке\n\n"
             f"Профиль курьера: {html.escape(str(request.get('driver_name') or 'найден')[:120])}\n"
             f"Заявка отправлена: {created_label} МСК\n\n"
             "Администратор проверит соответствие профиля и Telegram. Повторно отправлять номер не нужно."
         )
     if status == "approved":
         return (
-            "✅ <b>Заявка подтверждена</b>\n\n"
+            "✅ Заявка подтверждена\n\n"
             "Твой Telegram привязан к профилю курьера. Нажми «✅ Уже курьер», чтобы открыть личный кабинет."
         )
     if status == "rejected":
         return (
-            "❌ <b>Заявка отклонена</b>\n\n"
+            "❌ Заявка отклонена\n\n"
             "Привязка не изменена. Напиши в поддержку ЛУНАПАРКА, чтобы уточнить причину."
         )
     return "📋 Статус заявки пока не определён. Напиши в поддержку ЛУНАПАРКА."
@@ -8408,7 +8408,7 @@ async def lookup_and_route_phone(
             for admin_id in admin_ids:
                 if str(admin_id).isdigit():
                     try:
-                        await tg_send_text(admin_id, admin_notice, parse_mode="HTML")
+                        await tg_send_text(admin_id, admin_notice, parse_mode="HTML", telegram_only=True)
                     except Exception:
                         logger.exception(
                             "Не удалось уведомить администратора о заявке: admin_id=%s request_id=%s",
@@ -8416,11 +8416,10 @@ async def lookup_and_route_phone(
                         )
         await tg_send_text(
             chat_id,
-            "🔐 <b>Профиль найден.</b> Заявка на привязку Telegram отправлена администраторам ЛУНАПАРКА.\n\n"
-            "⏳ <b>Статус: на проверке.</b> Доступ к кабинету откроется после подтверждения.\n"
+            "🔐 Профиль найден. Заявка на привязку Telegram отправлена администраторам ЛУНАПАРКА.\n\n"
+            "⏳ Статус: на проверке. Доступ к кабинету откроется после подтверждения.\n"
             "Проверить статус можно кнопкой «📋 Статус заявки».",
             reply_markup=_reply_kb([["📋 Статус заявки"], ["❓ Помощь"], ["⬅️ В начало"]]),
-            parse_mode="HTML",
         )
         logger.info(
             "Courier link approval requested: request_id=%s telegram_id=%s driver_id=%s new=%s",
@@ -10843,12 +10842,14 @@ async def handle_adminapp_dashboard(request: web.Request) -> web.Response:
                     "Теперь Telegram связан с профилем курьера. Нажми «✅ Уже курьер», чтобы открыть кабинет.",
                     reply_markup=kb_start_menu(is_admin=False),
                     parse_mode="HTML",
+                    telegram_only=True,
                 )
             else:
                 await tg_send_text(
                     decided["telegram_id"],
                     "Заявка на привязку не подтверждена. Напиши в поддержку ЛУНАПАРКА для уточнения.",
                     reply_markup=kb_start_menu(is_admin=False),
+                    telegram_only=True,
                 )
             return web.json_response(
                 {"ok": True, "request": decided},
