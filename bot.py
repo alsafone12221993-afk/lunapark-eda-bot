@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import html
 from email.utils import parsedate_to_datetime
 import hmac
 import json
@@ -2361,7 +2362,7 @@ def _courier_link_request_status_text(request: dict[str, Any] | None) -> str:
     if status == "pending":
         return (
             "⏳ <b>Заявка на привязку — на проверке</b>\n\n"
-            f"Профиль курьера: {str(request.get('driver_name') or 'найден')[:120]}\n"
+            f"Профиль курьера: {html.escape(str(request.get('driver_name') or 'найден')[:120])}\n"
             f"Заявка отправлена: {created_label} МСК\n\n"
             "Администратор проверит соответствие профиля и Telegram. Повторно отправлять номер не нужно."
         )
@@ -8395,13 +8396,13 @@ async def lookup_and_route_phone(
             username_label = f"@{tg_username}" if tg_username else "не указан"
             admin_notice = (
                 "🔔 <b>Новая заявка на привязку Telegram</b>\n\n"
-                f"👤 Курьер: {request_item.get('driver_name') or '—'}\n"
-                f"📱 Рабочий номер: {request_item.get('phone') or '—'}\n"
-                f"🆔 Telegram ID: <code>{chat_id}</code>\n"
-                f"🔗 Username: {username_label}\n"
-                f"🏙 Город: {request_item.get('city') or '—'}\n"
-                f"🚘 Парк: {request_item.get('park_name') or '—'}\n"
-                f"🪪 Fleet ID: {request_item.get('driver_id') or '—'}\n\n"
+                f"👤 Курьер: {html.escape(str(request_item.get('driver_name') or '—'))}\n"
+                f"📱 Рабочий номер: {html.escape(str(request_item.get('phone') or '—'))}\n"
+                f"🆔 Telegram ID: <code>{html.escape(str(chat_id))}</code>\n"
+                f"🔗 Username: {html.escape(username_label)}\n"
+                f"🏙 Город: {html.escape(str(request_item.get('city') or '—'))}\n"
+                f"🚘 Парк: {html.escape(str(request_item.get('park_name') or '—'))}\n"
+                f"🪪 Fleet ID: {html.escape(str(request_item.get('driver_id') or '—'))}\n\n"
                 "Открой Mini App → Админка → «Привязки курьеров», чтобы проверить заявку."
             )
             for admin_id in admin_ids:
